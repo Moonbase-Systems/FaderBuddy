@@ -5691,6 +5691,7 @@
 	(symbol
 		(lib_id "Connector_Generic:Conn_01x05")
 		(at 82.55 181.61 0)
+		(mirror x)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -5711,7 +5712,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "Conn_01x05"
+		(property "Value" "A1251WR-5P (MX1.25 5P kątowe)"
 			(at 85.09 182.8799 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -5722,7 +5723,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" "modified:PinHeader_1x05_P2.54mm_Horizontal_no_pin_silk"
+		(property "Footprint" "Connector_Molex:Molex_PicoBlade_53048-0510_1x05_P1.25mm_Horizontal"
 			(at 82.55 181.61 0)
 			(hide yes)
 			(show_name no)
@@ -5744,7 +5745,7 @@
 				)
 			)
 		)
-		(property "Description" "Generic connector, single row, 01x05, script generated (kicad-library-utils/schlib/autogen/connector/)"
+		(property "Description" "MX1.25 (PicoBlade) 5P kątowe THT; kolejność: 1 SCL, 2 SDA, 3 VCC, 4 GND, 5 V_MOT"
 			(at 82.55 181.61 0)
 			(hide yes)
 			(show_name no)
@@ -5755,7 +5756,7 @@
 				)
 			)
 		)
-		(property "LCSC" ""
+		(property "LCSC" "C225100"
 			(at 82.55 181.61 0)
 			(hide yes)
 			(show_name no)
@@ -9675,7 +9676,7 @@
 		(in_bom yes)
 		(on_board yes)
 		(in_pos_files yes)
-		(dnp no)
+		(dnp yes)
 		(fields_autoplaced yes)
 		(uuid "f90af9f2-52ba-4c9d-924c-6e975bad0550")
 		(property "Reference" "J1"

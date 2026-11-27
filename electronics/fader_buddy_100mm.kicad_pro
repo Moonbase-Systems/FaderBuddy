@@ -79,10 +79,6 @@
       ],
       "drc_exclusions": [
         [
-          "courtyards_overlap|99045000|52455000|203137fc-b8e4-46bd-9c1e-dd0d2c21291e|5889cd1e-6975-4c1f-a703-21f042d780cf",
-          "Courtyard on right angle headers - ok"
-        ],
-        [
           "silk_over_copper|64422000|44910000|ab2a0b54-f1ea-4e72-a521-131132a2ff82|7c283daf-3577-48b7-a900-657d25e9e47d",
           "UPDI silkscreen overlap with pad - ok"
         ],
