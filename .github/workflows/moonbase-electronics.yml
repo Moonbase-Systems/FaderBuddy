@@ -1,0 +1,97 @@
+name: Moonbase electronics
+
+# Production package of the 100 mm FaderBuddy (Behringer MF100T / Soundwell SM10001) used in the
+# Moonbase Commander strips. Same pipeline as Moonbase-Systems/moonbase-commander (electronics.yml).
+# - pull_request / push / manual: package as an artifact, DRC reported, not enforced.
+# - tag "100mm/rev<N>" (e.g. 100mm/rev2): DRC must be clean, package published as a GitHub release.
+# The build is ci/moonbase/export_module.py, which also runs locally.
+
+on:
+  pull_request:
+  push:
+    branches: [moonbase]
+    tags: ['100mm/rev*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KICAD_IMAGE: kicad/kicad:10.0.6
+  FT_VERSION: v5.3.0
+  PROJECT: fader_buddy_100mm
+  MODULE: 100mm
+
+jobs:
+  export:
+    name: Export ${{ github.ref_type == 'tag' && github.ref_name || 'fader_buddy_100mm' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: kicad/kicad:10.0.6
+      options: --user root
+    env:
+      HOME: /root
+    steps:
+      # On a PR, check out the branch head, not GitHub's temporary merge commit,
+      # so the hash stamped on the silkscreen is a real commit.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Fabrication Toolkit ${{ env.FT_VERSION }}
+        uses: actions/checkout@v4
+        with:
+          repository: bennymeg/Fabrication-Toolkit
+          ref: ${{ env.FT_VERSION }}
+          path: .ft
+
+      - name: Export
+        env:
+          STRICT: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}
+        run: python3 ci/moonbase/export_module.py electronics --project "$PROJECT" --module "$MODULE" --out build --ft .ft
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "build/$MODULE/summary.md" ]; then
+            cat "build/$MODULE/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: electronics-100mm
+          path: build/100mm
+          if-no-files-found: ignore
+
+  release:
+    name: Release
+    needs: export
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: electronics-100mm
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev="${GITHUB_REF_NAME#*/}"
+          {
+            cat dist/summary.md
+            echo
+            echo "Built from \`${GITHUB_SHA::7}\` with KiCad ${KICAD_IMAGE#*:} and Fabrication Toolkit ${FT_VERSION}."
+            echo "\`*-jlc.zip\` is the JLCPCB upload (gerbers and drill files). Board parameters and the J3 pinout are in \`MOONBASE.md\`."
+          } > notes.md
+          shopt -s nullglob
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "FaderBuddy 100mm $rev" \
+            --notes-file notes.md \
+            dist/*.zip dist/*.csv dist/*.pdf dist/*.ipc dist/*.json
