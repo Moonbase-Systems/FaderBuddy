@@ -13,7 +13,8 @@ Behringer MF100T / Soundwell SM10001NKA0X-HA1 fader.
 
 Molex PicoBlade 53048-0510 footprint, populated with CJT A1251WR-5P (LCSC C225100).
 Cable housing A1251H-5P (C338943) or Molex 51021-0500, contacts A1251-TP (C338954).
-The cable is wired 1:1 to the matching MX1.25 connector on the Commander strip carrier.
+The ready-made cable XFCN XF-P000190 (LCSC C5454598, plugs on the same side) is reversed, pin 1 to pin 5,
+so the Commander strip carrier has its MX1.25 connector in the reverse order (carrier pin k = rev2 pin 6-k).
 
 | Pin | Net |
 |---|---|
@@ -23,8 +24,8 @@ The cable is wired 1:1 to the matching MX1.25 connector on the Commander strip c
 | 4 | GND |
 | 5 | V_MOT (5 V) |
 
-Do not connect a rev1 board (pin 1 = V_MOT) to a rev2 carrier with a 1:1 cable: it puts the
-motor supply on SCL. J1, J4 and J5 stay unpopulated in the Commander.
+Do not connect a rev1 board (pin 1 = V_MOT) to the Commander carrier: with the reversed cable
+V_MOT lands on the carrier's SCL pin. J1, J4 and J5 stay unpopulated in the Commander.
 
 ## Board
 
