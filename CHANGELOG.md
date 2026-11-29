@@ -49,6 +49,7 @@ for production purposes.
   same place. The keyed housing faces the board edge, which reverses the pin order:
   1 SCL, 2 SDA, 3 VCC, 4 GND, 5 V_MOT. J1 (the 2.54mm socket alternative) is marked
   DNP. Four traces rerouted at J3; no other circuit change. See `MOONBASE.md`.
+  The back-side pin labels sit under J3 at its 1.25mm pitch; the J1 labels stay on the front.
 - **rev1** - Initial board for the Soundwell SM10001 100mm motor fader. Same circuit as hardware v1.3; the outline and fader footprint differ. Design files are `electronics/fader_buddy_100mm.*`.
 
 ---

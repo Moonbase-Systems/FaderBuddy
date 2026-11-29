@@ -7616,7 +7616,7 @@
 		)
 	)
 	(gr_text "SCL"
-		(at 87.2 55.5 90)
+		(at 92.3 55.5 90)
 		(layer "B.SilkS")
 		(uuid "e0444fe2-b313-447e-8c89-cc1756bf2c7a")
 		(effects
@@ -7628,7 +7628,7 @@
 		)
 	)
 	(gr_text "SDA"
-		(at 89.74 55.5 90)
+		(at 93.55 55.5 90)
 		(layer "B.SilkS")
 		(uuid "e30b5867-eec2-4fbd-b272-5f6439d50677")
 		(effects
@@ -7640,7 +7640,7 @@
 		)
 	)
 	(gr_text "V_{IO}"
-		(at 92.28 55.5 90)
+		(at 94.8 55.5 90)
 		(layer "B.SilkS")
 		(uuid "bfa0278a-1ecd-407b-bbd5-df20998e173e")
 		(effects
@@ -7652,7 +7652,7 @@
 		)
 	)
 	(gr_text "GND"
-		(at 94.82 55.5 90)
+		(at 96.05 55.5 90)
 		(layer "B.SilkS")
 		(uuid "4aab5aae-f2e4-4435-9e0a-1ba89f2a96d2")
 		(effects
@@ -7664,7 +7664,7 @@
 		)
 	)
 	(gr_text "V_{MOT}"
-		(at 97.36 55.5 90)
+		(at 97.3 55.5 90)
 		(layer "B.SilkS")
 		(uuid "308e4e9c-434c-4ff5-8002-b3dd26ab2551")
 		(effects
