@@ -14,6 +14,9 @@ SHARED_HEADERS = {
     REPO_ROOT / 'firmware/src/shared/i2c_data.h': [
         REPO_ROOT / 'esphome/components/fader_buddy/i2c_data.h',
     ],
+    REPO_ROOT / 'firmware/src/shared/i2c_frame.h': [
+        REPO_ROOT / 'esphome/components/fader_buddy/i2c_frame.h',
+    ],
     REPO_ROOT / 'firmware/src/shared/bootloader_protocol.h': [
         REPO_ROOT / 'esphome/components/fader_buddy/bootloader_protocol.h',
     ],

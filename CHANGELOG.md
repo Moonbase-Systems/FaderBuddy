@@ -14,11 +14,18 @@ the protocol version; see `firmware/src/shared/i2c_data.h`.
 
 ## Compatibility
 
-Any firmware works with any component 0.2.0 or later - a component newer than
-the firmware just logs a warning and skips features the firmware can't do
-(e.g. move speed, motor characterisation). Component 0.1.0 needs the fader's
-protocol version to match exactly, so it won't start against a future
-firmware that bumps the protocol.
+| Firmware | Protocol | Component |
+|---|---|---|
+| 1.0 - 1.4 | v5 | any |
+| 2.0 | v6 | 0.4.0 or later |
+
+A component newer than the firmware just logs a warning and skips what the
+firmware can't do (e.g. frames with a CRC, move speed, motor characterisation).
+
+Firmware 2.0 does not answer an older host: components 0.2.0 - 0.3.1 log
+"newer than the v5 this component was built against" and then read only 0xFF
+from it, and 0.1.0 does not start. Update the host first, then the faders. The
+firmware update over I2C works in both directions with components from 0.3.0 on.
 
 Firmware 1.0 predates `REG_FW_VERSION` and reports no version at all; hosts
 that check it will read `0xFFFF` and should treat that as firmware 1.0.
@@ -55,6 +62,23 @@ for production purposes.
 ---
 
 ## Firmware (ATtiny1616)
+
+### 2.0 - unreleased
+
+- **Breaking: I2C protocol v6.** Every register access is a request frame and a
+  reply frame with a sequence number and a CRC-16, so a damaged transfer is
+  noticed on both sides. A host repeats a request that got no good reply; the
+  fader does a repeated request only once and answers with the same reply. The
+  registers and their values are the same as in v5. The layout is the one of the
+  Moonbase Commander buses, see `firmware/src/shared/i2c_frame.h`.
+- Requests that the fader does not know, or with a wrong length or a layer above
+  7, are refused with a reason. They were ignored before.
+- Two new requests: `STOP` takes the drive off until the next move or
+  self-calibration, haptics included, and works as a general call to all faders
+  on the bus. `ECHO` returns its data, for measuring the bus.
+- Without a frame, and unchanged: reading `REG_VERSION` and `REG_FW_VERSION`, and
+  writing `REG_ENTER_BOOTLOADER`. Finding a fader and updating it over I2C work
+  the same on every version. The bootloader is unchanged.
 
 ### 1.4 - unreleased
 
@@ -139,6 +163,14 @@ layer-addressed registers.
 ---
 
 ## ESPHome component
+
+### 0.4.0 - unreleased
+
+- Speaks protocol v6 (firmware 2.0): every register access has a CRC-16 and is
+  repeated up to three times. Faders with protocol v5 keep working without it,
+  with a warning at startup.
+- Reads are repeated after a failure on protocol v5, too. Only writes were.
+- A fader that sits in its bootloader is no longer polled for its state.
 
 ### 0.3.0 - unreleased
 

@@ -489,6 +489,8 @@ usable answer. The boot log says which of the two cases it was:
   protocol older than v5. That firmware also predates I2C bootloader entry
   (firmware 1.3), so it needs a one-time UPDI reflash; no update over I2C can
   reach it. The component is marked failed.
+- `Fader speaks protocol v5, without a CRC` - a warning only. The fader works;
+  its firmware is older than 2.0 and a damaged transfer goes unnoticed.
 
 A fader sitting in its bootloader with no application is *neither* of these -
 it answers the probe with its own marker, reports `bootloader (no app)` as its

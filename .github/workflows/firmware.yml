@@ -16,6 +16,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Test the I2C frames on the host
+        run: |
+          cmake -S firmware/test/i2c_frame -B build/i2c_frame
+          cmake --build build/i2c_frame
+          ctest --test-dir build/i2c_frame --output-on-failure
+          npm --prefix software/mcp2221-webhid test
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

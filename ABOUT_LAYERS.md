@@ -66,17 +66,18 @@ See `firmware/src/shared/i2c_data.h` for complete protocol definitions including
 
 #### Layer-Addressed Register Protocol
 
-Reading/writing specific layers uses a protocol where the layer index (0-7) is included in the transaction:
+Reading/writing specific layers uses a protocol where the layer index (0-7) is the first data byte of the request. Each request and reply is a frame with a CRC-16, see `firmware/src/shared/i2c_frame.h`:
 
 **Write to a layer's target position:**
 ```
-I2C Write: [REG_LAYER_TARGET, layer_index, position_value]
+Request: type I2C_FRAME_REGISTER(REG_LAYER_TARGET), data [layer_index, position_value]
+Reply:   no data
 ```
 
 **Read a layer's haptic config:**
 ```
-I2C Write: [REG_LAYER_HAPTIC_CONFIG, layer_index]  // Set register and layer to query
-I2C Read:  [config_bytes...]                       // Firmware returns config for specified layer
+Request: type I2C_FRAME_REGISTER(REG_LAYER_HAPTIC_CONFIG), data [layer_index]
+Reply:   data [config_bytes...]
 ```
 
 ### STATE Register
@@ -276,7 +277,7 @@ Haptic configs can be set statically in YAML or changed dynamically via actions.
 - `write_layer_target()`: Handles target position writes for any layer
 - `write_layer_haptic_config()`: Handles haptic config writes for any layer
 
-**I2C handlers**: Implement layer-addressed register protocol using `queried_layer` state variable to track two-step read operations.
+**I2C handlers**: `i2c_handle_request()` gets one checked request at a time, with the layer in its data, and fills in the reply.
 
 **Mode transitions**: Check for `pending_layer_change` when entering MODE_INPUT_IDLE and apply if present.
 
@@ -293,7 +294,7 @@ Haptic configs can be set statically in YAML or changed dynamically via actions.
 
 ## References
 
-- **I2C Protocol and register definitions**: `firmware/src/shared/i2c_data.h`
+- **I2C Protocol and register definitions**: `firmware/src/shared/i2c_data.h`, `firmware/src/shared/i2c_frame.h`
 - **Firmware implementation**: `firmware/src/main.cpp`
 - **ESPHome component**: `esphome/components/fader_buddy/`
 - **Complete example with display**: `esphome/examples/multi-fader-display.yaml`

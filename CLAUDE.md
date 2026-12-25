@@ -17,7 +17,14 @@ FaderBuddy is a bidirectional motor fader control system with integrated capacit
   - `src/motor_cal.{h,cpp}` - Self-calibration: the endpoint sweep and the per-unit
     motor characterisation, plus the derivation of the live gains from it. Driven a
     tick at a time by `motorcal_tick()`; the caller owns the mode and the EEPROM
-  - `src/shared/i2c_data.h` - I2C protocol v5 definitions (shared across all components)
+  - `src/shared/i2c_data.h` - I2C protocol v6 register map (shared across all components)
+  - `src/shared/i2c_frame.h` - The CRC-16 frames around every register access: layout,
+    CRC, and the host side with its repeats, for firmware and C/C++ hosts
+  - `src/i2c_peripheral.{h,cpp}` - The fader side of the frames: checks a request, does a
+    repeated one only once, keeps the reply. No hardware in it; main.cpp has the Wire
+    callbacks and `i2c_handle_request()` with the registers
+  - `test/i2c_frame/` - Runs the real application on a computer against a mocked chip and
+    a bus with faults. `vectors.txt` has frames from the Moonbase Commander bus library
   - `src/bootloader/bootloader.c` + `src/shared/bootloader_protocol.h` - The I2C
     bootloader in the ATtiny1616 boot section, and the wire protocol it shares with
     every host. Not field-updatable - see `ABOUT_I2C_BOOTLOADER.md`
@@ -53,6 +60,13 @@ FaderBuddy is a bidirectional motor fader control system with integrated capacit
 **IMPORTANT**: All PlatformIO commands require activating the pipenv environment first:
 ```bash
 source ~/.platformio/penv/bin/activate
+```
+
+The I2C tests need no PlatformIO, only CMake, a C++ compiler and Node:
+```bash
+cmake -S firmware/test/i2c_frame -B build/i2c_frame && cmake --build build/i2c_frame
+ctest --test-dir build/i2c_frame --output-on-failure
+(cd software/mcp2221-webhid && npm test)
 ```
 
 Then you can use PlatformIO commands - make sure to cd to the repo root before running these (there are multiple platformio setups within the repo).
@@ -254,7 +268,7 @@ esphome run examples/multi-fader-display.yaml
 - Per-layer haptic configuration (detent count, strength, mode)
 - Per-layer position restore on layer changes
 - Rate limiting per sensor (value_change_min_interval)
-- Protocol v5 compatible with layer-addressed registers
+- Speaks protocol v6 (frames with a CRC-16) and v5 (plain registers)
 
 **Example Configuration:**
 See `esphome/examples/multi-fader-display.yaml` for ESP32-S3 with LVGL display integration.
@@ -298,20 +312,26 @@ changing observable behaviour of any of the three, and bump `FW_VERSION_MINOR`
 
 The FaderBuddy acts as an I2C peripheral with a configurable address (base 0x20 + 3-bit hardware address from jumpers). The protocol is defined in `firmware/src/shared/i2c_data.h`.
 
-**Current Protocol Version:** v5
+**Current Protocol Version:** v6
 
 **Key Concepts:**
+- **Frames**: every register access is a request and a reply with a sequence number and a
+  CRC-16 (`i2c_frame.h`). Only `REG_VERSION`, `REG_FW_VERSION` and `REG_ENTER_BOOTLOADER`
+  work without one, the same on every firmware and next to the bootloader, so a host can
+  always find and update a fader. Never add another plain access: one damaged bit could
+  turn a frame into it
+- **Flash is nearly full**: `fb_app_only` has 14848 bytes and leaves under 50 free.
+  Check the size after every change
 - **Layer-addressed registers** (0x0E, 0x0F): Require layer index (0-7) in the access sequence
 - **8 layers per fader**: Each with independent target position and haptic configuration
 - **State register** (0x01): 32-bit packed register containing mode, layer, nonces, and touch state
 - **Position/haptic nonces**: Used to detect user input vs. remote command echo
-- **Optional move speed**: `LAYER_TARGET` (0x0E) accepts an optional 4th byte capping move
-  speed, as a unitless 0-255 value spanning the validated speed range (255 = full speed).
-  Three-byte writes behave exactly as before, so this is backwards compatible and did not
-  bump the protocol version. A host that uses the byte should send it on every move,
-  255 included - a 3-byte write leaves the layer's *stored* speed in place rather than
-  moving at full speed. Send 3 bytes only to firmware predating the byte, which ignores
-  a 4-byte write entirely
+- **Optional move speed**: `LAYER_TARGET` (0x0E) takes an optional byte after the position
+  capping move speed, as a unitless 0-255 value spanning the validated speed range (255 =
+  full speed). A host that uses the byte should send it on every move, 255 included -
+  without it the layer's *stored* speed stays in place rather than moving at full speed.
+  Leave it out only for firmware predating the byte (1.0), which ignores such a write
+  entirely
 - **Firmware version** (0x11): `REG_FW_VERSION`, a packed `(major << 8) | minor` u16, distinct
   from the protocol version at 0x00. Hosts feature-detect on this; firmware predating it reads
   back as 0xFFFF. The protocol version is only bumped when an existing register's wire format

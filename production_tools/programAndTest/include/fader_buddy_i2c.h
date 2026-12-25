@@ -18,6 +18,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include "i2c_data.h"
+#include "i2c_frame.h"
 
 #define FADER_BUDDY_I2C_ADDR 0x20  // Motor fader I2C base address (see firmware/src/main.cpp)
 
@@ -46,11 +47,17 @@ public:
   bool clearError();
   bool selfCalibrate();
 
+  // Any register, as a frame with a CRC from protocol v6 on and as plain bytes on
+  // v5. data of a write is what follows the register: the layer and/or the value.
+  bool readRegister(uint8_t reg, uint8_t* data, uint8_t len);
+  bool writeRegister(uint8_t reg, const uint8_t* data = nullptr, uint8_t len = 0);
+
 private:
   uint8_t _address;
   TwoWire* _wire;
+  uint8_t _protocolVersion;  // 0: not known, ask before the next access
+  I2cFrameHost _frames;
 
-  bool readRegister(uint8_t reg, uint8_t* data, size_t len);
-  bool writeRegister(uint8_t reg);
-  bool writeRegister(uint8_t reg, uint8_t data);
+  bool usesFrames(bool& frames);
+  bool readPlain(uint8_t reg, uint8_t* data, uint8_t len);
 };

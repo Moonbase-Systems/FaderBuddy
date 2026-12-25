@@ -256,6 +256,10 @@ Reading register `0x00` is the universal probe:
 | `0xB0` (`BL_VERSION_MARKER`)  | The bootloader is resident; no usable app |
 | NAK / no response             | Device absent, unpowered, or bus wedged |
 
+This read, `REG_FW_VERSION` and the write of `REG_ENTER_BOOTLOADER` are the only
+accesses to the application without a CRC-16 frame. They stay as they are in
+every protocol version, so a host can update a fader whatever it runs.
+
 `REG_VERSION` is a protocol compatibility version and is too coarse to drive
 updates, so the application also serves **`REG_FW_VERSION`** (0x11), a packed
 `(major << 8) | minor`. The host compares that against the version it has

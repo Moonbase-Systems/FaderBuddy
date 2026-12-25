@@ -26,6 +26,7 @@
 #include "esphome/core/optional.h"
 
 #include "i2c_data.h"
+#include "i2c_frame.h"
 
 #include <string>
 
@@ -34,10 +35,10 @@ namespace fader_buddy {
 
 // Version of this ESPHome component, independent of the fader's firmware
 // version. Logged at startup so a bug report identifies both halves.
-#define FADER_BUDDY_COMPONENT_VERSION "0.3.1"
+#define FADER_BUDDY_COMPONENT_VERSION "0.4.0"
 
 
-// Protocol v5: Layer management is now handled in firmware
+// Layer management is handled in firmware since protocol v5
 // ESPHome component is a simple protocol wrapper
 
 class FaderBuddy : public PollingComponent, public i2c::I2CDevice {
@@ -53,7 +54,7 @@ class FaderBuddy : public PollingComponent, public i2c::I2CDevice {
      void dump_config() override;
      float get_setup_priority() const override;
 
-    // Layer management (Protocol v5: forwards to firmware)
+    // Layer management (forwards to firmware)
     void set_active_layer(uint8_t layer_index);
     uint8_t get_active_layer() const;
     // Moves at the layer's configured default speed (see set_layer_default_speed).
@@ -128,7 +129,11 @@ class FaderBuddy : public PollingComponent, public i2c::I2CDevice {
     protected:
         bool read_sensor_data_();
         void send_layer_haptic_config_(uint8_t layer, uint8_t mode, uint8_t detent_count, uint8_t detent_strength);
-        bool write_with_retry_(const uint8_t *data, size_t len, uint8_t retries = 3);
+        // Read (out_len != 0) or write one register, the way the fader's protocol
+        // version wants it: a frame with a CRC from v6 on, plain bytes on v5.
+        // data is what follows the register: the layer and/or the value.
+        bool access_register_(uint8_t reg, const uint8_t *data, uint8_t len, uint8_t *out = nullptr,
+                              uint8_t out_len = 0) const;
 
         Trigger<uint8_t, uint8_t> *on_manual_move_{new Trigger<uint8_t, uint8_t>()};
         Trigger<uint8_t, uint8_t> *on_raw_position_update_{new Trigger<uint8_t, uint8_t>()};
@@ -168,6 +173,11 @@ class FaderBuddy : public PollingComponent, public i2c::I2CDevice {
         bool last_touch_{false};
         uint8_t last_double_tap_nonce_{0};
         uint16_t firmware_version_{FW_VERSION_NONE};
+        // What the last version probe said; decides how registers are accessed.
+        uint8_t protocol_version_{I2C_PROTOCOL_VERSION};
+        // Sequence number and counters of the frames. Mutable: reading a register
+        // does not change the component as far as its const methods promise.
+        mutable I2cFrameHost frame_host_{};
         // Set when the version probe at setup saw the bootloader's marker rather
         // than a protocol version, i.e. the fader has no working app image. The
         // one case where an update is viable despite no readable app version.

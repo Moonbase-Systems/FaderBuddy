@@ -1,0 +1,30 @@
+# I2C frames of protocol v6, made with the bus library of the Moonbase Commander
+# and not with the code in this repository, so that both sides stay the same.
+#
+#   name  address  request as written  reply as read ("-": general call, no reply)
+#
+# In this order, after a start with an empty EEPROM: a write is read back later.
+stop 20 010000dd6c 8100009082
+stop_general_call 00 01010080c1 -
+echo_empty 20 020200e25e 820200afb0
+echo_5 20 02030501264b7095df11 82030501264b7095c9b3
+echo_64 20 02044001264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71cb71f 82044001264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c1883
+version 20 10050056ca 90050106d4ad
+serial 20 180600aa38 98060a112233445566778899aa808e
+motor_cal_defaults 20 2207009b6d a2070c0000000000000000000230085ed5
+cal_touch 20 140800fc56 940800b1b8
+clear_error 20 150900f857 950900b5b9
+active_layer_read 20 1d0a0004a5 9d0a0100a1dc
+active_layer_write 20 1d0b0100e185 9d0b007a7a
+target_read_default 20 1e0c0105af6c 9e0c01801928
+target_write 20 1e0d0205c85fa5 9e0d00898c
+target_read 20 1e0e0105c10c 9e0e01c8be84
+target_write_speed 20 1e0f030621805edf 9e0f00efee
+haptic_write 20 1ffe030201aad176 9ffe00f82e
+haptic_read 20 1fff0102133d 9fff0201aa6081
+seq_wraps 20 1f000102dc5e 9f000201aa2b22
+refused_unknown 20 031000b07f ff10010181e5
+refused_length 20 15110101f0c5 ff11010286b6
+refused_value 20 1e1202086492d6 ff120105af01
+other_address_21 21 1013001277 9013010661ed
+other_address_27 27 1e140200ff8e97 9e1400923d
