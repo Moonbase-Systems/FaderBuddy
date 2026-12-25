@@ -15,8 +15,11 @@
 
 /**
  * FaderBuddy I2C Protocol Implementation
- * Protocol version: 5
+ * Protocol versions: 6 (every access is a frame with a CRC-16) and 5 (the same
+ * registers without frames). readVersion() works on both and picks one.
  * All multi-byte values are big-endian (MSB first)
+ *
+ * The frames are described in firmware/src/shared/i2c_frame.h.
  *
  * v5 Changes from v3:
  * - REG_TARGET (0x02) removed - use layer-addressed REG_LAYER_TARGET (0x0E)
@@ -26,12 +29,36 @@
  * - New layer-addressed protocol for per-layer configuration
  */
 
+const FIRST_VERSION_WITH_FRAMES = 6;
+const FRAME_OVERHEAD = 5;  // type, seq, len, CRC high, CRC low
+const FRAME_TRIES = 3;
+const FRAME_REPLY = 0x80;
+const FRAME_ERROR = 0xFF;
+
+/**
+ * CRC-16/CCITT-FALSE
+ */
+export function crc16(bytes) {
+    let crc = 0xFFFF;
+    for (const byte of bytes) {
+        crc ^= byte << 8;
+        for (let i = 0; i < 8; i++) {
+            crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xFFFF;
+        }
+    }
+    return crc;
+}
+
 export class FaderBuddy {
     constructor(i2cBus, address = 0x20) {
         this.bus = i2cBus;
         this.address = address;
+        this.protocolVersion = null;  // set by readVersion()
+        // A random start: the fader may still hold the reply to a request from
+        // before the page was reloaded.
+        this.seq = Math.floor(Math.random() * 256);
 
-        // Register addresses (Protocol v5)
+        // Register addresses
         this.REG_VERSION = 0x00;
         this.REG_STATE = 0x01;
         // 0x02 removed in v5
@@ -72,12 +99,72 @@ export class FaderBuddy {
     }
 
     /**
+     * Whether this fader wants frames. Asks for the version if nobody did.
+     */
+    async usesFrames() {
+        if (this.protocolVersion === null) {
+            await this.readVersion();
+        }
+        return this.protocolVersion >= FIRST_VERSION_WITH_FRAMES;
+    }
+
+    /**
+     * Send one request frame and read its reply. The same bytes go out again
+     * until a good reply comes back; the fader does a repeated request only once.
+     * @param {number} reg - Register address
+     * @param {Uint8Array} data - Data of the request
+     * @param {number} length - Number of bytes the reply has to have
+     * @returns {Uint8Array} - Data of the reply
+     */
+    async request(reg, data, length) {
+        const type = reg + 0x10;
+        const seq = this.seq;
+        this.seq = (this.seq + 1) & 0xFF;
+        const body = [seq, data.length, ...data];
+        const crc = crc16([this.address << 1, type, ...body]);
+        const frame = new Uint8Array([...body, crc >> 8, crc & 0xFF]);
+        // A refusal has one byte of data, so an empty reply is read with room for it.
+        const readLength = Math.max(length, 1) + FRAME_OVERHEAD;
+
+        let problem;
+        for (let attempt = 0; attempt < FRAME_TRIES; attempt++) {
+            let reply;
+            try {
+                await this.bus.writeI2cBlock(this.address, type, frame.length, frame);
+                const result = await this.bus.i2cRead(this.address, readLength);
+                reply = new Uint8Array(result.buffer);
+            } catch (e) {
+                problem = e.message;
+                continue;
+            }
+            const end = 3 + reply[2];
+            if (reply.length < end + 2 ||
+                crc16([this.address << 1 | 1, ...reply.subarray(0, end)]) !== this.bytesToUint16BE(reply, end) ||
+                reply[1] !== seq) {
+                problem = 'damaged reply';
+                continue;
+            }
+            if (reply[0] === FRAME_ERROR && reply[2] === 1) {
+                throw new Error(`Fader refused register 0x${reg.toString(16)}, reason ${reply[3]}`);
+            }
+            if (reply[0] === (type | FRAME_REPLY) && reply[2] === length) {
+                return reply.slice(3, end);
+            }
+            problem = 'unexpected reply';
+        }
+        throw new Error(`No good reply for register 0x${reg.toString(16)}: ${problem}`);
+    }
+
+    /**
      * Read a register using the I2C bus
      * @param {number} reg - Register address
      * @param {number} length - Number of bytes to read
      * @returns {Uint8Array} - Register data
      */
     async readRegister(reg, length) {
+        if (await this.usesFrames()) {
+            return await this.request(reg, new Uint8Array(0), length);
+        }
         const result = await this.bus.readI2cBlock(this.address, reg, length);
         return new Uint8Array(result.buffer);
     }
@@ -88,18 +175,24 @@ export class FaderBuddy {
      * @param {Uint8Array} data - Data to write (optional for command registers)
      */
     async writeRegister(reg, data = new Uint8Array(0)) {
+        if (await this.usesFrames()) {
+            await this.request(reg, data, 0);
+            return;
+        }
         await this.bus.writeI2cBlock(this.address, reg, data.length, data);
     }
 
     /**
      * Read a layer-addressed register
-     * Protocol: Write [register, layer], then read N bytes
      * @param {number} reg - Register address
      * @param {number} layer - Layer index (0-7)
      * @param {number} length - Number of bytes to read
      * @returns {Uint8Array} - Register data
      */
     async readLayerRegister(reg, layer, length) {
+        if (await this.usesFrames()) {
+            return await this.request(reg, new Uint8Array([layer]), length);
+        }
         // Write register address and layer index
         await this.bus.writeI2cBlock(this.address, reg, 1, new Uint8Array([layer]));
         // Read the data (use raw read without register address)
@@ -109,14 +202,13 @@ export class FaderBuddy {
 
     /**
      * Write to a layer-addressed register
-     * Protocol: Write [register, layer, ...data]
      * @param {number} reg - Register address
      * @param {number} layer - Layer index (0-7)
      * @param {Uint8Array} data - Data to write
      */
     async writeLayerRegister(reg, layer, data) {
         const payload = new Uint8Array([layer, ...data]);
-        await this.bus.writeI2cBlock(this.address, reg, payload.length, payload);
+        await this.writeRegister(reg, payload);
     }
 
     /**
@@ -153,22 +245,23 @@ export class FaderBuddy {
     }
 
     /**
-     * Read protocol version
+     * Read protocol version. Without a frame, on every version.
      * @returns {number} - Protocol version
      */
     async readVersion() {
-        const data = await this.readRegister(this.REG_VERSION, 1);
-        return data[0];
+        const result = await this.bus.readI2cBlock(this.address, this.REG_VERSION, 1);
+        this.protocolVersion = new Uint8Array(result.buffer)[0];
+        return this.protocolVersion;
     }
 
     /**
-     * Read and parse state register (REG_STATE) - Protocol v5 format
+     * Read and parse state register (REG_STATE)
      * Returns an object with all state fields extracted from the packed uint32
      *
-     * v5 STATE register bitfields:
+     * STATE register bitfields:
      * - Bit 0: Touch detected (1 bit)
      * - Bits 1-3: Mode (3 bits)
-     * - Bits 4-6: Active layer (3 bits) - NEW in v5
+     * - Bits 4-6: Active layer (3 bits)
      * - Bits 7-14: Position (8 bits)
      * - Bits 15-16: Position nonce (2 bits)
      * - Bits 17-27: Raw ADC (11 bits)
@@ -180,14 +273,14 @@ export class FaderBuddy {
         const data = await this.readRegister(this.REG_STATE, 4);
         const state = this.bytesToUint32BE(data);
 
-        // Extract bitfields (Protocol v5 layout)
+        // Extract bitfields
         // Bit 0: Touch detected
         const touchDetected = (state & 0x01) !== 0;
 
         // Bits 1-3: Mode (3 bits)
         const mode = (state >> 1) & 0x07;
 
-        // Bits 4-6: Active layer (3 bits) - NEW in v5
+        // Bits 4-6: Active layer (3 bits)
         const activeLayer = (state >> 4) & 0x07;
 
         // Bits 7-14: Position (8 bits)
@@ -252,7 +345,7 @@ export class FaderBuddy {
     }
 
     /**
-     * Read haptic configuration for a specific layer (16-bit, Protocol v5)
+     * Read haptic configuration for a specific layer (16-bit)
      *
      * Haptic config bitfields (16-bit):
      * - Bits 0-2: Mode (3 bits)
@@ -280,7 +373,7 @@ export class FaderBuddy {
     }
 
     /**
-     * Set haptic configuration for a specific layer (16-bit, Protocol v5)
+     * Set haptic configuration for a specific layer (16-bit)
      * @param {number} layer - Layer index (0-7)
      * @param {number} mode - Haptic mode (0=NO_HAPTICS, 1=SMOOTH_WITH_MAGNET_ENDS, 2=DETENTS)
      * @param {number} detentCount - 4-bit detent count (0-15)

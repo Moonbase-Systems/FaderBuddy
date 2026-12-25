@@ -29,10 +29,14 @@ namespace fader_buddy {
 
 static const char *const TAG = "fader_buddy";
 
+// v5 has the same registers as v6, only without frames around them. It stays
+// supported because such a fader needs this component to be updated.
+static const uint8_t OLDEST_PROTOCOL_VERSION = 5;
+
 bool FaderBuddy::s_update_in_progress = false;
 
 FaderBuddy::FaderBuddy() : PollingComponent(), i2c::I2CDevice() {
-  // Protocol v5: No layer state initialization needed - firmware manages layers
+  // No layer state initialization needed - firmware manages layers
 }
 
 // The boot-time version probe is the one read that decides whether this fader
@@ -66,6 +70,15 @@ void FaderBuddy::setup() {
   if (this->get_update_interval() < App.get_loop_interval()) {
     high_freq_.start();
   }
+
+  frame_host_.write = [](void *self, uint8_t, const uint8_t *data, uint8_t len) {
+    return static_cast<FaderBuddy *>(self)->write(data, len) == esphome::i2c::ErrorCode::NO_ERROR;
+  };
+  frame_host_.read = [](void *self, uint8_t, uint8_t *data, uint8_t len) {
+    return static_cast<FaderBuddy *>(self)->read(data, len) == esphome::i2c::ErrorCode::NO_ERROR;
+  };
+  frame_host_.context = this;
+  frame_host_.seq = random_uint32();
 
   probe_and_init_(true);
 }
@@ -126,26 +139,32 @@ void FaderBuddy::probe_and_init_(bool first_attempt) {
                   "Press the firmware update button, or run fader_buddy.update_firmware, to recover it.");
   }
 
-  // Older protocols really are incompatible - the register layout differs - but
-  // a NEWER one is not, because bumps are only made for changes a host can
-  // ignore. Failing on those would brick this host on a fader that merely got
-  // updated, so warn and carry on instead.
+  // Protocols before v5 really are incompatible - the register layout differs.
+  // A NEWER one may not work either, but failing on it would take away the way
+  // to update the fader, which is the same on every version, so warn and carry
+  // on instead.
   //
   // There is no recovery path to offer here either, image configured or not:
   // I2C bootloader entry arrived in firmware 1.3, long after protocol v5, so
   // anything reporting less than v5 also predates REG_ENTER_BOOTLOADER and can
   // only be migrated over UPDI.
-  if (buffer < I2C_PROTOCOL_VERSION) {
+  if (buffer < OLDEST_PROTOCOL_VERSION) {
     ESP_LOGE(TAG, "Init: Incompatible I2C protocol version. Expected at least %d but got %d. "
                   "This firmware also predates I2C bootloader entry, so it needs a one-time "
                   "UPDI reflash - no update over I2C is possible.",
-             I2C_PROTOCOL_VERSION, buffer);
+             OLDEST_PROTOCOL_VERSION, buffer);
     this->mark_failed();
     return;
   }
   if (buffer > I2C_PROTOCOL_VERSION && !this->bootloader_resident_) {
     ESP_LOGW(TAG, "Fader reports protocol v%d, newer than the v%d this component was built against. "
                   "Continuing, but consider updating the component.", buffer, I2C_PROTOCOL_VERSION);
+  }
+
+  this->protocol_version_ = buffer;
+  if (buffer < I2C_PROTOCOL_VERSION_FRAMES) {
+    ESP_LOGW(TAG, "Fader speaks protocol v%d, without a CRC: a damaged transfer is not noticed. "
+                  "Update its firmware to 2.0 or newer.", buffer);
   }
 
   ESP_LOGCONFIG(TAG, "FaderBuddy initialized (component %s, protocol v%d)",
@@ -155,6 +174,9 @@ void FaderBuddy::probe_and_init_(bool first_attempt) {
   read_serial_number_();
   read_firmware_version_();
   read_motor_calibration_();
+  if (this->bootloader_resident_) {
+    return;  // no app that could take a layer or a haptic config
+  }
 
   // Flag a config that asks for something this fader's firmware cannot do, at
   // startup rather than waiting for the first move to warn.
@@ -241,11 +263,9 @@ void FaderBuddy::read_serial_number_() {
     return;
   }
 
-  uint8_t reg = REG_SERIAL;
   uint8_t serial[10];
-  auto read_result = this->write_read(&reg, 1, serial, sizeof(serial));
-  if (read_result != esphome::i2c::ErrorCode::NO_ERROR) {
-    ESP_LOGW(TAG, "Failed to read serial number: %d", read_result);
+  if (!access_register_(REG_SERIAL, nullptr, 0, serial, sizeof(serial))) {
+    ESP_LOGW(TAG, "Failed to read serial number");
     return;
   }
 
@@ -261,7 +281,8 @@ void FaderBuddy::read_serial_number_() {
   }
 }
 
-// Read the reported firmware version and derive what this fader can do.
+// Read the reported firmware version and derive what this fader can do. Without
+// a frame: this register reads the same on every protocol version.
 // Firmware predating the register leaves the bus undriven, so the read
 // succeeds and returns 0xFFFF rather than failing - hence checking the value,
 // not just the error code.
@@ -332,9 +353,8 @@ void FaderBuddy::read_motor_calibration_() {
     return;  // Older firmware has no such register; nothing to report
   }
 
-  uint8_t reg = REG_MOTOR_CAL;
   uint8_t b[12] = {0};
-  if (this->write_read(&reg, 1, b, sizeof(b)) != esphome::i2c::ErrorCode::NO_ERROR) {
+  if (!access_register_(REG_MOTOR_CAL, nullptr, 0, b, sizeof(b))) {
     ESP_LOGW(TAG, "Failed to read motor calibration");
     return;
   }
@@ -380,6 +400,11 @@ void FaderBuddy::update() {
     return;
   }
 
+  // No app, so no state to poll: the bootloader only knows its own commands.
+  if (bootloader_resident_) {
+    return;
+  }
+
   // Check all layers for deferred triggers to fire
   for (uint8_t layer = 0; layer < 8; layer++) {
     if (layer_states_[layer].has_deferred_value && layer_states_[layer].value_change_min_interval > 0) {
@@ -402,12 +427,9 @@ void FaderBuddy::update() {
 }
 
 bool FaderBuddy::read_sensor_data_() {
-  uint8_t reg = REG_STATE;
   uint8_t buffer[4];
-
-  auto read_result = this->write_read(&reg, 1, buffer, 4);
-  if (read_result != esphome::i2c::ErrorCode::NO_ERROR) {
-    ESP_LOGE(TAG, "Failed to read data: %d", read_result);
+  if (!access_register_(REG_STATE, nullptr, 0, buffer, sizeof(buffer))) {
+    ESP_LOGE(TAG, "Failed to read data");
     return false;
   }
 
@@ -502,37 +524,32 @@ bool FaderBuddy::read_sensor_data_() {
   return true;
 }
 
-// Set the active layer (Protocol v5: simple write to firmware)
+// Set the active layer
 void FaderBuddy::set_active_layer(uint8_t layer_index) {
   if (layer_index > 7) {
     ESP_LOGE(TAG, "Invalid layer index: %d", layer_index);
     return;
   }
 
-  // Simple write to firmware
-  uint8_t buffer[] = {REG_ACTIVE_LAYER, layer_index};
-  if (write_with_retry_(buffer, 2)) {
+  if (access_register_(REG_ACTIVE_LAYER, &layer_index, 1)) {
     ESP_LOGI(TAG, "Set active layer to %d", layer_index);
   } else {
     ESP_LOGE(TAG, "Failed to set active layer %d", layer_index);
   }
 }
 
-// Get the active layer (Protocol v5: read from firmware)
+// Get the active layer (reads it from the firmware)
 uint8_t FaderBuddy::get_active_layer() const {
-  uint8_t reg = REG_ACTIVE_LAYER;
   uint8_t buffer = 0;
-
-  auto read_result = this->write_read(&reg, 1, &buffer, 1);
-  if (read_result != esphome::i2c::ErrorCode::NO_ERROR) {
-    ESP_LOGE(TAG, "Failed to read active layer: %d", read_result);
+  if (!access_register_(REG_ACTIVE_LAYER, nullptr, 0, &buffer, 1)) {
+    ESP_LOGE(TAG, "Failed to read active layer");
     return 0;
   }
 
   return buffer & 0x07;
 }
 
-// Move fader to a specific position (Protocol v5: use REG_LAYER_TARGET)
+// Move fader to a specific position
 // position: USER-FACING position (0-255)
 // layer: which layer to move (0-7)
 // Uses the layer's configured default speed.
@@ -573,16 +590,15 @@ void FaderBuddy::remote_move_to(uint8_t position, uint8_t layer, uint8_t speed) 
   // equivalent to a full-speed move if the layer was already at full speed.
   // Firmware predating the byte ignores a 4-byte write entirely, so that case
   // (where speed has been forced to LAYER_SPEED_FULL above) still sends 3.
-  uint8_t buffer[] = {REG_LAYER_TARGET, layer, hw_position, speed};
-  size_t len = speed_supported_ ? 4 : 3;
-  if (write_with_retry_(buffer, len)) {
+  uint8_t data[] = {layer, hw_position, speed};
+  if (access_register_(REG_LAYER_TARGET, data, speed_supported_ ? 3 : 2)) {
     ESP_LOGD(TAG, "Set layer %d target to %d (user position) at speed %d", layer, position, speed);
   } else {
     ESP_LOGE(TAG, "Failed to write layer %d target", layer);
   }
 }
 
-// Get the restore position for a layer (Protocol v5: layer-addressed read)
+// Get the restore position for a layer (layer-addressed read)
 // Returns USER-FACING position (0-255)
 uint8_t FaderBuddy::get_position(uint8_t layer) const {
   if (layer > 7) {
@@ -590,14 +606,9 @@ uint8_t FaderBuddy::get_position(uint8_t layer) const {
     return 0;
   }
 
-  // Write layer index to query
-  uint8_t write_buffer[] = {REG_LAYER_TARGET, layer};
-
-  // Read restore position for that layer
   uint8_t read_buffer = 0;
-  auto read_result = this->write_read(write_buffer, 2, &read_buffer, 1);
-  if (read_result != esphome::i2c::ErrorCode::NO_ERROR) {
-    ESP_LOGE(TAG, "Failed to read layer position: %d", read_result);
+  if (!access_register_(REG_LAYER_TARGET, &layer, 1, &read_buffer, 1)) {
+    ESP_LOGE(TAG, "Failed to read layer position");
     return 0;
   }
 
@@ -605,43 +616,56 @@ uint8_t FaderBuddy::get_position(uint8_t layer) const {
   return invert_ ? (255 - read_buffer) : read_buffer;
 }
 
-// Helper: Write to I2C with retries for transient failures
-bool FaderBuddy::write_with_retry_(const uint8_t *data, size_t len, uint8_t retries) {
-  for (uint8_t attempt = 0; attempt < retries; attempt++) {
-    auto result = this->write(data, len);
+// Helper: one register access, repeated on transient failures
+bool FaderBuddy::access_register_(uint8_t reg, const uint8_t *data, uint8_t len, uint8_t *out,
+                                  uint8_t out_len) const {
+  if (protocol_version_ >= I2C_PROTOCOL_VERSION_FRAMES) {
+    uint8_t reason = 0;
+    auto result = i2c_frame_request(&frame_host_, this->get_i2c_address(), I2C_FRAME_REGISTER(reg), data, len,
+                                    out_len != 0 ? out : &reason, out_len);
+    if (result == I2C_FRAME_REFUSED) {
+      ESP_LOGE(TAG, "Fader refused register 0x%02X, reason %d", reg, out_len != 0 ? out[0] : reason);
+    } else if (result != I2C_FRAME_OK) {
+      ESP_LOGE(TAG, "No good answer for register 0x%02X in %d attempts", reg, I2C_FRAME_TRIES);
+    }
+    return result == I2C_FRAME_OK;
+  }
+
+  // Protocol v5: [register, ...data], and the bare value back
+  uint8_t buffer[4] = {reg};
+  if (len > sizeof(buffer) - 1) {
+    return false;
+  }
+  for (uint8_t i = 0; i < len; i++) {
+    buffer[1 + i] = data[i];
+  }
+  for (uint8_t attempt = 0; attempt < I2C_FRAME_TRIES; attempt++) {
+    auto result = out_len != 0 ? this->write_read(buffer, 1 + len, out, out_len) : this->write(buffer, 1 + len);
     if (result == esphome::i2c::ErrorCode::NO_ERROR) {
       return true;
     }
-    if (attempt < retries - 1) {
-      ESP_LOGD(TAG, "I2C write failed (attempt %d/%d), retrying...", attempt + 1, retries);
-      delay(1);  // Small delay before retry
-    }
+    delay(1);  // Small delay before retry
   }
-  ESP_LOGE(TAG, "I2C write failed after %d attempts", retries);
+  ESP_LOGE(TAG, "I2C access to register 0x%02X failed after %d attempts", reg, I2C_FRAME_TRIES);
   return false;
 }
 
-// Helper: Send haptic config to firmware over I2C (Protocol v5: 16-bit format)
+// Helper: Send haptic config to firmware over I2C (16-bit format)
 void FaderBuddy::send_layer_haptic_config_(
     uint8_t layer,
     uint8_t mode,
     uint8_t detent_count,
     uint8_t detent_strength) {
 
-  // Build haptic config (16 bits) - Protocol v5 format using constants from i2c_data.h
+  // Build haptic config (16 bits) using constants from i2c_data.h
   uint16_t config = 0;
   config |= (mode << HAPTIC_MODE_bp) & HAPTIC_MODE_bm;
   config |= (detent_count << HAPTIC_DETENT_COUNT_bp) & HAPTIC_DETENT_COUNT_bm;
   config |= (detent_strength << HAPTIC_DETENT_STRENGTH_bp) & HAPTIC_DETENT_STRENGTH_bm;
 
-  // Write to firmware (4 bytes: register + layer + config big-endian)
-  uint8_t buffer[4];
-  buffer[0] = REG_LAYER_HAPTIC_CONFIG;
-  buffer[1] = layer;
-  buffer[2] = (config >> 8) & 0xFF;  // High byte
-  buffer[3] = config & 0xFF;         // Low byte
-
-  if (!write_with_retry_(buffer, 4)) {
+  // Layer + config, big-endian
+  uint8_t data[] = {layer, (uint8_t) (config >> 8), (uint8_t) (config & 0xFF)};
+  if (!access_register_(REG_LAYER_HAPTIC_CONFIG, data, sizeof(data))) {
     ESP_LOGE(TAG, "Failed to write layer haptic config for layer %d", layer);
   }
 }
@@ -706,8 +730,7 @@ uint8_t FaderBuddy::get_layer_default_speed(uint8_t layer) const {
 }
 
 void FaderBuddy::run_self_calibration() {
-  uint8_t buffer = REG_SELF_CAL;
-  if (!write_with_retry_(&buffer, 1)) {
+  if (!access_register_(REG_SELF_CAL, nullptr, 0)) {
     ESP_LOGE(TAG, "Failed to write self-calibration command");
   }
 }
@@ -873,6 +896,7 @@ void FaderBuddy::finish_update_(bool ok, const std::string &error) {
     return;
   }
   bootloader_resident_ = (probe == BL_VERSION_MARKER);
+  protocol_version_ = probe;
   read_firmware_version_();
   publish_firmware_text_(firmware_version_text_() + " (update failed)");
   on_firmware_update_result_->trigger(false, error);
@@ -1087,6 +1111,7 @@ void FaderBuddy::update_tick_() {
       uint8_t v;
       if (bl_read_version_byte_(v) && v != BL_VERSION_MARKER && v != 0xFF && v != 0x00) {
         bootloader_resident_ = false;
+        protocol_version_ = v;  // the new app may speak another one than the old
         enter_update_stage_(UPDATE_CONFIRM);
         return;
       }

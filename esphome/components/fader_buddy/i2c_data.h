@@ -17,7 +17,8 @@
 
 #include <stdint.h>
 
-#define I2C_PROTOCOL_VERSION (5)  // v5: Layer management in firmware, 16-bit haptic config
+#define I2C_PROTOCOL_VERSION (6)  // v6: every register access is a frame with a CRC-16
+#define I2C_PROTOCOL_VERSION_FRAMES (6)  // first version with frames; hosts speak v5 below it
 // The protocol version covers the WIRE FORMAT of the registers below. Bump it
 // only for a backwards incompatible change; additive changes that older hosts
 // can simply ignore leave it alone. Feature-detect on FW_VERSION instead; hosts
@@ -45,15 +46,15 @@
  * Overridable via build flag (-DFW_VERSION=N) so one-off builds can stamp a
  * different version without touching this default.
  */
-#define FW_VERSION_MAJOR (1)
-#define FW_VERSION_MINOR (4)
+#define FW_VERSION_MAJOR (2)
+#define FW_VERSION_MINOR (0)
 #ifndef FW_VERSION
 #define FW_VERSION ((FW_VERSION_MAJOR << 8) | FW_VERSION_MINOR)
 #endif
 #define FW_VERSION_NONE (0xFFFF)  // read back from firmware predating the register
 
 // Minimum firmware version that honours the LAYER_TARGET speed byte. Older
-// firmware ignores a 4-byte write completely, so a host MUST check this before
+// firmware ignores a write with it completely, so a host MUST check this before
 // sending one rather than letting the move be silently dropped.
 #define FW_VERSION_MOVE_SPEED (0x0101)  // 1.1
 
@@ -75,12 +76,12 @@
 
 
 /*
- * I2C Register Map (Protocol Version 5)
+ * I2C Register Map (Protocol Version 6)
  * ======================================
  *
  * Addr | Register Name       | Access  | Type | Description
  * -----|---------------------|---------|------|------------
- * 0x00 | VERSION             | R       | u8   | Protocol version (currently 5)
+ * 0x00 | VERSION             | R       | u8   | Protocol version (currently 6)
  * -----|---------------------|---------|------|------------
  * 0x01 | STATE               | R       | u32  | Current state (includes active layer in bits 4-6)
  * -----|---------------------|---------|------|------------
@@ -127,20 +128,36 @@
  * 0xF2 | DEBUG_GAINS         | W       | u8[3]| Runtime gain override (DEBUG_DRIVE builds only)
  * -----|---------------------|---------|------|------------
  *
- * Protocol:
+ * Frames:
+ * Every access is a request frame from the host and a reply frame from the fader,
+ * both with a sequence number and a CRC-16. The layout, the rules for repeating
+ * and the code for both sides are in i2c_frame.h.
+ * - The type of a request is I2C_FRAME_REGISTER(register): register + 0x10, and
+ *   0x70-0x72 for the debug registers. The type of a reply has bit 7 set, too.
  * - Simple registers:
- *   - Read:  Write register address, then read N bytes
- *   - Write: Write register address + N data bytes
+ *   - Read:  no data; the reply has the value
+ *   - Write: the value as data; the reply is empty
  * - Layer-addressed registers (0x0E, 0x0F):
- *   - Read:  Write [register, layer], then read N bytes for that layer
- *   - Write: Write [register, layer, ...data] to write to specific layer
- *
- * LAYER_TARGET (0x0E) accepts an OPTIONAL trailing speed byte:
- *   [0x0E, layer, position]        - move at full speed (unchanged behaviour)
- *   [0x0E, layer, position, speed] - move no faster than this
- * Three-byte writes behave exactly as before, so this is backwards compatible
- * and does not change the protocol version. See LAYER_SPEED below.
+ *   - Read:  data = [layer]; the reply has the value of that layer
+ *   - Write: data = [layer, ...value]; the reply is empty
+ *   LAYER_TARGET takes an OPTIONAL speed byte: [layer, position] leaves the
+ *   layer's speed alone, [layer, position, speed] sets it. See LAYER_SPEED below.
  * - All multi-byte values are big-endian (MSB first)
+ * - A request that the fader does not know, or with a wrong length or value, is
+ *   refused: the reply has the type I2C_FRAME_ERROR and one byte with the reason.
+ * - Two more requests are not registers: I2C_FRAME_STOP takes the drive off until
+ *   the next move or self-calibration, haptics included, and may be written as a
+ *   general call to all faders at once. I2C_FRAME_ECHO returns its data.
+ *
+ * Without a frame, and the same on every firmware and in the bootloader:
+ * - Write [0x00], read 1 byte:  VERSION. Always the first thing to ask.
+ * - Write [0x11], read 2 bytes: FW_VERSION
+ * - Write [0x10, magic (4 bytes)]: ENTER_BOOTLOADER. This one has no framed form.
+ * The fader ignores any other write without a frame.
+ *
+ * v6 Breaking Changes from v5:
+ * - In v5 the host wrote [register, ...data] and read the bare value, without a
+ *   CRC. The registers and their values are the same.
  *
  * v5 Breaking Changes from v4:
  * - HAPTIC_CONFIG changed from 32-bit to 16-bit (removed nonce and target position)
@@ -222,13 +239,13 @@
  * reachable at all: the motor cannot sustain continuous rotation there and
  * creeps in stick-slip steps instead, which is why 0 stops where it does.
  *
- * A 3-byte write leaves the layer's stored speed alone, and layers power up at
+ * A write without the byte leaves the layer's stored speed alone, and layers power up at
  * LAYER_SPEED_FULL, so a host that never sends the byte moves at full speed.
  *
  * A host that DOES use the byte should send it on every move, LAYER_SPEED_FULL
- * included: dropping back to a 3-byte write re-applies whatever limit the layer
- * last stored, rather than moving at full speed. Send 3 bytes only when talking
- * to firmware that predates the byte, which ignores a 4-byte write entirely.
+ * included: leaving it out re-applies whatever limit the layer last stored,
+ * rather than moving at full speed. Leave it out only when talking to firmware
+ * that predates the byte, which ignores a write with it entirely.
  */
 #define LAYER_SPEED_SLOWEST (0)
 #define LAYER_SPEED_FULL (255)

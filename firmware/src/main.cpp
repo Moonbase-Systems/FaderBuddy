@@ -21,6 +21,8 @@
 
 #include "shared/i2c_data.h"
 #include "shared/bootloader_protocol.h"
+#include "shared/i2c_frame.h"
+#include "i2c_peripheral.h"
 #include "util.h"
 #include "motor_cal.h"
 #include "motor_control.h"
@@ -125,6 +127,7 @@ float stiction_ramp = 0;                // extra drive ramped in while stalled
 float move_max_velocity = MOVE_VEL_UNLIMITED;  // 0 = unlimited
 float drive_ceiling = MOVE_MAX_DUTY;    // take-up ceiling, re-armed on direction change
 int8_t move_direction = 0;              // commanded direction of the move in progress
+bool motor_stopped = false;             // I2C STOP: no drive until the next move or self-calibration
 float velocity_ewma = 0;                // ADC counts/sec, + toward the motor end
 float last_control_ewma = 0;
 uint32_t last_control_tick_us = 0;
@@ -161,18 +164,16 @@ uint16_t input_calib_min = 40;
 uint16_t input_calib_max = 1010;
 
 int16_t target_adc = 512;
-uint8_t current_register = REG_VERSION;  // Track which register was last accessed
 
 // Haptic configuration storage
 uint32_t haptic_config = 0;  // Bit-packed haptic configuration register (currently active layer's config)
 
-// Layer state storage (27 bytes total) - Protocol v5+
+// Layer state storage (34 bytes total) - Protocol v5+
 uint16_t layer_haptic_configs[8];      // 16 bytes - 16-bit haptic config per layer
 uint8_t layer_restore_positions[8];    // 8 bytes - restore position per layer (0-255)
 uint8_t layer_speeds[8];               // 8 bytes - per-layer move speed (see LAYER_SPEED_*)
 uint8_t active_layer = 0;              // 1 byte - currently active layer (0-7)
 uint8_t pending_layer_change = 0xFF;   // 1 byte - deferred layer change (0xFF = none, 0-7 = layer)
-uint8_t queried_layer = 0;             // 1 byte - for layer-addressed read protocol
 
 const int16_t WINDOW_SIZE = 8;
 int16_t position_window_upper = WINDOW_SIZE;
@@ -192,6 +193,7 @@ volatile uint32_t i2c_outgoing_state = state;
 // ISR -> Main loop communication (incoming requests from I2C writes)
 volatile bool i2c_clear_error_request = false;
 volatile bool i2c_self_cal_request = false;
+volatile bool i2c_stop_request = false;
 volatile bool i2c_enter_bootloader_request = false;  // set when a valid REG_ENTER_BOOTLOADER arrives
 volatile uint8_t i2c_layer_change_request = 0xFF;  // 0xFF = none, 0-7 = layer
 
@@ -199,7 +201,7 @@ struct LayerTargetWrite {
   uint8_t layer;
   uint8_t target;
   uint8_t speed;     // optional move speed (see LAYER_SPEED_*)
-  bool has_speed;    // false = 3-byte write, leave the layer's speed as-is
+  bool has_speed;    // false = write without the byte, leave the layer's speed as-is
   bool valid;
 };
 volatile LayerTargetWrite i2c_layer_target_write = {0, 0, LAYER_SPEED_FULL, false, false};
@@ -380,49 +382,146 @@ void setup_tca0() {
   TCA0.SPLIT.CTRLA = TCA_SPLIT_ENABLE_bm | TCA_SPLIT_CLKSEL_DIV4_gc;  // 19.6 kHz
 }
 
-// Big-endian multi-byte replies. Consolidating these into helpers rather than
-// writing the bytes out at each call site is worth real flash on this part -
-// every Wire.write() is a call, and the register handler has a lot of them.
-void i2c_write_u16(uint16_t v) {
-  uint8_t b[2] = {(uint8_t)(v >> 8), (uint8_t)v};
-  Wire.write(b, 2);
+static void put_u16(uint8_t *out, uint16_t v) {
+  out[0] = (uint8_t)(v >> 8);
+  out[1] = (uint8_t)v;
 }
 
-void i2c_write_u32(uint32_t v) {
-  uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
-  Wire.write(b, 4);
-}
+// Do one request from the host (see i2c_peripheral.h).
+// IMPORTANT: This runs in ISR context - only set flags/copy data, no state changes!
+// A refused request changes nothing.
+int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_t *reply) {
+  // Every register that takes a layer takes it first.
+  const uint8_t layer = data[0];
+  if (type >= I2C_FRAME_REGISTER(REG_ACTIVE_LAYER) &&
+      type <= I2C_FRAME_REGISTER(REG_LAYER_HAPTIC_CONFIG) && len != 0 && layer > 7) {
+    return -I2C_FRAME_ERR_VALUE;
+  }
 
-// I2C request handler - called when master requests data
-// IMPORTANT: This runs in ISR context - only read i2c_ prefixed state!
-void onI2cRequest() {
-  uint8_t r = current_register;
-  if (r == REG_VERSION) {
-      Wire.write(I2C_PROTOCOL_VERSION);
-  } else if (r == REG_FW_VERSION) {
-      i2c_write_u16(FW_VERSION);
-  } else if (r == REG_STATE) {
-      // Snapshot once: the main loop can update i2c_outgoing_state between
-      // byte writes, which would hand the controller a torn value.
-      i2c_write_u32(i2c_outgoing_state);
-  } else if (r == REG_UPTIME) {
-      i2c_write_u32(millis());
-  } else if (r == REG_TOUCH_RAW) {
-      i2c_write_u16(touch_sensor.sensorData);
-  } else if (r == REG_SERIAL) {
-      // Read 10-byte serial number from SIGROW
-      Wire.write((const uint8_t *)&SIGROW.SERNUM0, 10);
-  } else if (r == REG_TOUCH_DELTA) {
-      // Touch delta (signed 16-bit): sensorData - reference
-      i2c_write_u16((uint16_t)ptc_get_node_delta(&touch_sensor));
-  } else if (r == REG_TOUCH_REF) {
-      // Touch reference value (unsigned 16-bit)
-      i2c_write_u16(touch_sensor.reference);
-  } else if (r == REG_TOUCH_RECAL) {
-      // Touch recalibration count (unsigned 16-bit)
-      i2c_write_u16(touch_recal_count);
+  // How many bytes of data the request takes. Compared behind the switch, so that
+  // an unknown request is never reported as a wrong length. That is soon enough
+  // for a read; a request that does something looks at len itself.
+  uint8_t takes = 0;
+
+  // Most replies are one big-endian number. Those only pick it here and share
+  // the code behind the switch, which is worth real flash on this part.
+  uint32_t value = 0;
+  uint8_t value_len = 0;
+  uint8_t reply_len = 0;  // of a reply that is written out in its case
+  switch (type) {
+    case I2C_FRAME_STOP:
+      if (len != 0) break;
+      // Whatever was asked for before the stop and not started yet is off, too.
+      i2c_self_cal_request = false;
+      i2c_layer_change_request = 0xFF;
+      i2c_layer_target_write.valid = false;
 #if DEBUG_DRIVE
-  } else if (r == REG_DEBUG_STATUS) {
+      i2c_debug_drive_valid = false;
+#endif
+      i2c_stop_request = true;
+      break;
+
+    case I2C_FRAME_REGISTER(REG_VERSION):
+      value = I2C_PROTOCOL_VERSION;
+      value_len = 1;
+      break;
+    case I2C_FRAME_REGISTER(REG_FW_VERSION):
+      value = FW_VERSION;
+      value_len = 2;
+      break;
+    case I2C_FRAME_REGISTER(REG_STATE):
+      value = i2c_outgoing_state;
+      value_len = 4;
+      break;
+    case I2C_FRAME_REGISTER(REG_UPTIME):
+      value = millis();
+      value_len = 4;
+      break;
+    case I2C_FRAME_REGISTER(REG_TOUCH_RAW):
+      value = touch_sensor.sensorData;
+      value_len = 2;
+      break;
+    case I2C_FRAME_REGISTER(REG_TOUCH_DELTA):
+      // Touch delta (signed 16-bit): sensorData - reference
+      value = (uint16_t)ptc_get_node_delta(&touch_sensor);
+      value_len = 2;
+      break;
+    case I2C_FRAME_REGISTER(REG_TOUCH_REF):
+      value = touch_sensor.reference;
+      value_len = 2;
+      break;
+    case I2C_FRAME_REGISTER(REG_TOUCH_RECAL):
+      value = touch_recal_count;
+      value_len = 2;
+      break;
+    case I2C_FRAME_REGISTER(REG_SERIAL):
+      for (uint8_t i = 0; i < 10; i++) reply[i] = (&SIGROW.SERNUM0)[i];
+      reply_len = 10;
+      break;
+    case I2C_FRAME_REGISTER(REG_MOTOR_CAL):
+      reply[0] = motor_cal.valid;
+      reply[1] = motor_cal.bd[MOTORCAL_RISING];
+      reply[2] = motor_cal.bd[MOTORCAL_FALLING];
+      reply[3] = motor_cal.k[MOTORCAL_RISING];
+      reply[4] = motor_cal.k[MOTORCAL_FALLING];
+      put_u16(reply + 5, motor_cal.vjump[MOTORCAL_RISING]);
+      put_u16(reply + 7, motor_cal.vjump[MOTORCAL_FALLING]);
+      // What the control law actually runs with, derived or default, so a
+      // host can see the outcome without knowing how it is derived.
+      put_u16(reply + 9, (uint16_t)move_vel_min);
+      reply[11] = (uint8_t)move_deadband;
+      reply_len = 12;
+      break;
+
+    case I2C_FRAME_REGISTER(REG_CAL_TOUCH):
+      if (len == 0) pending_calibrate_touch = true;
+      break;
+    case I2C_FRAME_REGISTER(REG_CLEAR_ERROR):
+      if (len == 0) i2c_clear_error_request = true;
+      break;
+    case I2C_FRAME_REGISTER(REG_SELF_CAL):
+      if (len == 0) i2c_self_cal_request = true;
+      break;
+
+    case I2C_FRAME_REGISTER(REG_ACTIVE_LAYER):
+      if (len == 0) {
+        value = active_layer;
+        value_len = 1;
+      } else {
+        takes = 1;
+        if (len == 1) i2c_layer_change_request = layer;
+      }
+      break;
+    case I2C_FRAME_REGISTER(REG_LAYER_TARGET):
+      takes = 1;
+      if (len == 1) {
+        value = layer_restore_positions[layer];
+        value_len = 1;
+      } else if (len == 2 || len == 3) {
+        takes = len;
+        // Without the speed byte the layer's existing speed is left alone.
+        i2c_layer_target_write.layer = layer;
+        i2c_layer_target_write.target = data[1];
+        i2c_layer_target_write.has_speed = (len == 3);
+        i2c_layer_target_write.speed = data[2];
+        i2c_layer_target_write.valid = true;
+      }
+      break;
+    case I2C_FRAME_REGISTER(REG_LAYER_HAPTIC_CONFIG):
+      takes = 1;
+      if (len == 1) {
+        value = layer_haptic_configs[layer];
+        value_len = 2;
+      } else if (len == 3) {
+        takes = 3;
+        i2c_layer_haptic_write.layer = layer;
+        i2c_layer_haptic_write.config = (uint16_t)(data[1] << 8 | data[2]);
+        i2c_layer_haptic_write.valid = true;
+      }
+      break;
+
+#if DEBUG_DRIVE
+    case I2C_FRAME_REGISTER(REG_DEBUG_STATUS): {
       int16_t vel = (int16_t)debug_status_velocity;
       int16_t err_x8 = (int16_t)(debug_status_error * 8);
       const uint16_t vals[9] = {
@@ -431,147 +530,56 @@ void onI2cRequest() {
         debug_status_loop_hz, debug_status_tick_hz,
         (uint16_t)move_max_velocity,
       };
-      for (uint8_t i = 0; i < 9; i++) i2c_write_u16(vals[i]);
-#endif
-  } else if (r == REG_MOTOR_CAL) {
-      const uint8_t vals[12] = {
-        motor_cal.valid,
-        motor_cal.bd[MOTORCAL_RISING], motor_cal.bd[MOTORCAL_FALLING],
-        motor_cal.k[MOTORCAL_RISING], motor_cal.k[MOTORCAL_FALLING],
-        (uint8_t)(motor_cal.vjump[MOTORCAL_RISING] >> 8),
-        (uint8_t)motor_cal.vjump[MOTORCAL_RISING],
-        (uint8_t)(motor_cal.vjump[MOTORCAL_FALLING] >> 8),
-        (uint8_t)motor_cal.vjump[MOTORCAL_FALLING],
-        // What the control law actually runs with, derived or default, so a
-        // host can see the outcome without knowing how it is derived.
-        (uint8_t)(((uint16_t)move_vel_min) >> 8), (uint8_t)move_vel_min,
-        (uint8_t)move_deadband,
-      };
-      Wire.write(vals, 12);
-  } else if (r == REG_ACTIVE_LAYER) {
-      Wire.write(active_layer);
-  } else if (r == REG_LAYER_TARGET) {
-      // Return restore position for the previously queried layer
-      Wire.write(layer_restore_positions[queried_layer]);
-  } else if (r == REG_LAYER_HAPTIC_CONFIG) {
-      // Return haptic config for the previously queried layer (16 bits, big-endian)
-      uint16_t config = layer_haptic_configs[queried_layer];
-      Wire.write((config >> 8) & 0xFF);  // High byte
-      Wire.write(config & 0xFF);          // Low byte
-  } else if (r == REG_FW_VERSION) {
-      // Application firmware version (16 bits, big-endian)
-      Wire.write((FW_VERSION >> 8) & 0xFF);  // High byte
-      Wire.write(FW_VERSION & 0xFF);         // Low byte
-  }
-}
-
-// I2C receive handler - called when master sends data
-// IMPORTANT: This runs in ISR context - only set flags/copy data, no state changes!
-void onI2cReceive(int howMany) {
-  if (howMany == 0) return;
-
-  // First byte is always the register address
-  current_register = Wire.read();
-
-  switch (current_register) {
-    case REG_CAL_TOUCH:
-      pending_calibrate_touch = true;
+      for (uint8_t i = 0; i < 9; i++) put_u16(reply + 2 * i, vals[i]);
+      reply_len = 18;
       break;
-    case REG_CLEAR_ERROR:
-      // Set flag for main loop to process
-      i2c_clear_error_request = true;
+    }
+    case I2C_FRAME_REGISTER(REG_DEBUG_GAINS):
+      takes = 3;
+      if (len != 3) break;
+      i2c_debug_gain_index = data[0];
+      i2c_debug_gain_value = (int16_t)(data[1] << 8 | data[2]);
+      i2c_debug_gain_valid = true;
       break;
-    case REG_SELF_CAL:
-      // Set flag for main loop to process
-      i2c_self_cal_request = true;
-      break;
-    case REG_ACTIVE_LAYER:
-      if (howMany == 2) {  // register + 1 byte layer index
-        uint8_t new_layer = Wire.read() & 0x07;  // Clamp to 0-7
-        i2c_layer_change_request = new_layer;
-      }
-      break;
-    case REG_LAYER_TARGET:
-      if (howMany == 2) {
-        // Read setup: register + layer index
-        queried_layer = Wire.read() & 0x07;
-      } else if (howMany == 3 || howMany == 4) {
-        // Write: register + layer + target position [+ optional speed].
-        // The 3-byte form is the original protocol and leaves the layer's
-        // existing speed alone, so old controllers are unaffected.
-        i2c_layer_target_write.layer = Wire.read() & 0x07;
-        i2c_layer_target_write.target = Wire.read();
-        i2c_layer_target_write.has_speed = (howMany == 4);
-        i2c_layer_target_write.speed = (howMany == 4) ? Wire.read() : LAYER_SPEED_FULL;
-        i2c_layer_target_write.valid = true;
-      }
-      break;
-    case REG_LAYER_HAPTIC_CONFIG:
-      if (howMany == 2) {
-        // Read setup: register + layer index
-        queried_layer = Wire.read() & 0x07;
-      } else if (howMany == 4) {
-        // Write: register + layer + 2 bytes config (big-endian)
-        // Copy data to volatile struct for main loop to process
-        i2c_layer_haptic_write.layer = Wire.read() & 0x07;
-        i2c_layer_haptic_write.config = ((uint16_t)Wire.read() << 8) | Wire.read();
-        i2c_layer_haptic_write.valid = true;
-      }
-      break;
-    case REG_ENTER_BOOTLOADER:
-      // Reboot into the I2C bootloader, but only if the exact magic payload is
-      // present (register + 4 big-endian magic bytes). Only set a flag here; the
-      // token write + software reset happen in the main loop (see §8/§9 of
-      // ABOUT_I2C_BOOTLOADER.md) -- never touch NVM/reset from ISR context.
-      if (howMany == 5) {
-        uint32_t magic = ((uint32_t)Wire.read() << 24) |
-                         ((uint32_t)Wire.read() << 16) |
-                         ((uint32_t)Wire.read() << 8) |
-                         ((uint32_t)Wire.read());
-        if (magic == ENTER_BOOTLOADER_MAGIC) {
-          i2c_enter_bootloader_request = true;
-        }
-      } else {
-        while (Wire.available()) Wire.read();
-      }
-      break;
-#if DEBUG_DRIVE
-    case REG_DEBUG_GAINS:
-      if (howMany == 4) {
-        i2c_debug_gain_index = Wire.read();
-        i2c_debug_gain_value = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
-        i2c_debug_gain_valid = true;
-      }
-      break;
-    case REG_DEBUG_DRIVE:
-      if (howMany == 3) {
-        i2c_debug_drive_flags = Wire.read();
-        i2c_debug_drive_duty = Wire.read();
-        i2c_debug_drive_valid = true;
-      }
+    case I2C_FRAME_REGISTER(REG_DEBUG_DRIVE):
+      takes = 2;
+      if (len != 2) break;
+      i2c_debug_drive_flags = data[0];
+      i2c_debug_drive_duty = data[1];
+      i2c_debug_drive_valid = true;
       break;
 #endif
-    case REG_VERSION:
-    case REG_FW_VERSION:
-    case REG_STATE:
-    case REG_UPTIME:
-    case REG_TOUCH_RAW:
-    case REG_SERIAL:
-    case REG_TOUCH_DELTA:
-    case REG_TOUCH_REF:
-    case REG_TOUCH_RECAL:
-      // Read-only registers, ignore writes
-      // Discard any excess data
-      while (Wire.available()) Wire.read();
-      break;
 
     default:
-      // Unknown register, discard data
-      // Discard any excess data
-      while (Wire.available()) Wire.read();
-      break;
+      // REG_ENTER_BOOTLOADER lands here, too: it has its own magic and no frame,
+      // the same on every firmware (see i2c_peripheral.cpp).
+      return -I2C_FRAME_ERR_UNKNOWN;
   }
+  if (len != takes) return -I2C_FRAME_ERR_LENGTH;
+  if (value_len == 0) return reply_len;
+  for (uint8_t i = value_len; i != 0; value >>= 8) reply[--i] = (uint8_t)value;
+  return value_len;
+}
 
+// Only a flag here; the token write + software reset happen in the main loop
+// (see ABOUT_I2C_BOOTLOADER.md) - never touch NVM/reset from ISR context.
+void i2c_handle_enter_bootloader() {
+  i2c_enter_bootloader_request = true;
+}
+
+// The Wire callbacks, both in ISR context: onI2cReceive after a write from the
+// host, onI2cRequest when the host starts to read.
+void onI2cRequest() {
+  uint8_t len;
+  const uint8_t *reply = i2c_peripheral_reply(len);
+  Wire.write(reply, len);
+}
+
+void onI2cReceive(int howMany) {
+  static uint8_t data[I2C_FRAME_MAX];
+  uint8_t len = 0;
+  while (len < sizeof(data) && len < (uint8_t)howMany) data[len++] = Wire.read();
+  i2c_peripheral_receive(Wire.getIncomingAddress(), data, len);
 }
 
 // Checksum over everything in the record except the checksum itself.
@@ -647,8 +655,8 @@ void setup_i2c() {
     ((fitted & (1 << 1))) +       // PC1 -> A1
     ((fitted & (1 << 2)) >> 2);   // PC2 -> A0
 
-  // Initialize I2C as slave
-  Wire.begin(address);
+  // Initialize I2C as slave, with the general call (address 0) for STOP
+  Wire.begin(address, true);
   Wire.onRequest(onI2cRequest);
   Wire.onReceive(onI2cReceive);
 }
@@ -759,6 +767,7 @@ void begin_remote_move() {
   remote_movement_start = now;
   remote_movement_start_position = input_ewma;
   remote_movement_steady_start = now;
+  motor_stopped = false;
   set_mode(MODE_REMOTE_MOVEMENT_IN_PROGRESS);
 }
 
@@ -971,7 +980,7 @@ void motor_update() {
           break;  // Exit switch since state may change
         }
         float error = target_adc - input_ewma;
-        if (error > move_deadband || error < -move_deadband) {
+        if (!motor_stopped && (error > move_deadband || error < -move_deadband)) {
           // Cascade control: the position loop turns error into a velocity
           // reference, the velocity loop delivers it via feedforward (plant
           // inverted) plus feedback. See "The control law" in
@@ -1025,8 +1034,9 @@ void motor_update() {
           motor_set(drive, true, MOTOR_IDLE_BRAKE);
           remote_movement_steady_start = now;
         } else {
-          // On target: hold with the bridge braked until we declare the move
-          // finished, so a loose carriage can't drift back out of the window.
+          // On target, or stopped by the host: hold with the bridge braked until
+          // we declare the move finished, so a loose carriage can't drift back
+          // out of the window.
           stiction_ramp = 0;
           motor_brake();
           if (now > remote_movement_steady_start + REMOTE_MOVEMENT_STEADY_THRESHOLD) {
@@ -1066,6 +1076,7 @@ void motor_update() {
       } else {
         // Haptics - extract current mode from haptic_config
         HapticMode haptic_mode = static_cast<HapticMode>((haptic_config & HAPTIC_MODE_bm) >> HAPTIC_MODE_bp);
+        if (motor_stopped) haptic_mode = HAPTIC_NO_HAPTICS;
 
         if (haptic_mode == HAPTIC_SMOOTH_WITH_MAGNET_ENDS) {
           // Magnetic endpoints - pull toward calibration limits when near
@@ -1228,7 +1239,6 @@ void setup() {
   }
   active_layer = 0;
   pending_layer_change = 0xFF;  // No pending change
-  queried_layer = 0;
 
   // Load active layer's haptic config into global haptic_config
   haptic_config = layer_haptic_configs[0];
@@ -1276,14 +1286,32 @@ void setup() {
 void enter_bootloader_now() {
   cli();
   // Stop the motor so it doesn't keep driving across the reset.
-  TCA0.SPLIT.HCMP1 = 0;
-  TCA0.SPLIT.HCMP2 = 0;
-  digitalWrite(PIN_MOTOR_A, LOW);
-  digitalWrite(PIN_MOTOR_B, LOW);
+  motor_coast();
 
   BL_ENTRY_TOKEN = BL_ENTRY_TOKEN_MAGIC;
   _PROTECTED_WRITE(RSTCTRL.SWRR, RSTCTRL_SWRE_bm);  // software reset (CCP IOREG protected)
   for (;;) {}  // wait for the reset to take effect
+}
+
+// I2C STOP: take the drive off, whatever the motor is doing. It stays off until
+// the host commands the next move or self-calibration, haptics included.
+void stop_motor() {
+  pending_layer_change = 0xFF;
+#if DEBUG_DRIVE
+  debug_drive_active = false;
+#endif
+  Mode mode = get_mode();
+  if (mode == MODE_REMOTE_MOVEMENT_IN_PROGRESS || mode == MODE_SELF_CALIBRATION) {
+    // Let the move end the ordinary way, only without drive: braked, then idle.
+    // Going idle at once would report the last bit of coasting as a move by
+    // hand. An interrupted self-calibration keeps the stored motor data; the
+    // travel limits, if it got that far, are the ones it has just measured.
+    begin_remote_move();
+    motor_brake();
+  } else {
+    motor_coast();
+  }
+  motor_stopped = true;
 }
 
 // Process I2C requests that were queued by ISR callbacks
@@ -1292,6 +1320,7 @@ void process_i2c_requests() {
   // Local copies of all i2c requests
   bool clear_error = false;
   bool self_cal = false;
+  bool stop = false;
   bool enter_bootloader = false;
   uint8_t layer_change = 0xFF;
   bool has_layer_target = false;
@@ -1319,6 +1348,9 @@ void process_i2c_requests() {
 
   self_cal = i2c_self_cal_request;
   i2c_self_cal_request = false;
+
+  stop = i2c_stop_request;
+  i2c_stop_request = false;
 
   enter_bootloader = i2c_enter_bootloader_request;
   i2c_enter_bootloader_request = false;
@@ -1368,6 +1400,9 @@ void process_i2c_requests() {
     enter_bootloader_now();
   }
 
+  // Before the other requests: they came after it, or they would be gone.
+  if (stop) stop_motor();
+
   if (clear_error) {
     if (get_mode() == MODE_ERROR) {
       set_mode(MODE_INPUT_IDLE);
@@ -1376,6 +1411,7 @@ void process_i2c_requests() {
 
   if (self_cal) {
     if (get_mode() != MODE_ERROR) {
+      motor_stopped = false;
       motorcal_begin(millis());
       set_mode(MODE_SELF_CALIBRATION);
     }

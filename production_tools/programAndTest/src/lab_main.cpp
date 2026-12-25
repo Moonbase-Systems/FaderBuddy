@@ -154,11 +154,8 @@ void dumpTrace() {
 
 // Raw open-loop drive command (DEBUG_DRIVE firmware builds only)
 bool debugDrive(uint8_t flags, uint8_t duty) {
-  WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-  WireFaderBuddy.write(REG_DEBUG_DRIVE);
-  WireFaderBuddy.write(flags);
-  WireFaderBuddy.write(duty);
-  return WireFaderBuddy.endTransmission() == 0;
+  const uint8_t data[] = {flags, duty};
+  return faderBuddy.writeRegister(REG_DEBUG_DRIVE, data, sizeof(data));
 }
 
 // Capture while holding an open-loop drive, refreshing it often enough to keep
@@ -304,21 +301,13 @@ void handleCommand(char* line) {
     if (!a || !b || !c || !d) { Serial.println("ERR usage: sstep <from> <to> <speed> <log_ms>"); return; }
     uint8_t speed = (uint8_t)atoi(c);
     // move to the start position at full speed
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_LAYER_TARGET);
-    WireFaderBuddy.write((uint8_t)0);
-    WireFaderBuddy.write((uint8_t)atoi(a));
-    WireFaderBuddy.write((uint8_t)LAYER_SPEED_FULL);
-    if (WireFaderBuddy.endTransmission() != 0) { Serial.println("ERR write from"); return; }
+    const uint8_t from[] = {0, (uint8_t)atoi(a), LAYER_SPEED_FULL};
+    if (!faderBuddy.writeRegister(REG_LAYER_TARGET, from, sizeof(from))) { Serial.println("ERR write from"); return; }
     waitIdle(6000);
     delay(500);
     // then the measured move, speed limited
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_LAYER_TARGET);
-    WireFaderBuddy.write((uint8_t)0);
-    WireFaderBuddy.write((uint8_t)atoi(b));
-    WireFaderBuddy.write(speed);
-    if (WireFaderBuddy.endTransmission() != 0) { Serial.println("ERR write to"); return; }
+    const uint8_t to[] = {0, (uint8_t)atoi(b), speed};
+    if (!faderBuddy.writeRegister(REG_LAYER_TARGET, to, sizeof(to))) { Serial.println("ERR write to"); return; }
     capture(atol(d), 5);
     dumpTrace();
     Serial.println("OK");
@@ -418,10 +407,8 @@ void handleCommand(char* line) {
   } else if (strcmp(cmd, "layer") == 0) {
     char* a = strtok(nullptr, " ");
     if (a == nullptr) { Serial.println("ERR usage: layer <0-7>"); return; }
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_ACTIVE_LAYER);
-    WireFaderBuddy.write((uint8_t)atoi(a));
-    Serial.println(WireFaderBuddy.endTransmission() == 0 ? "OK" : "ERR write");
+    const uint8_t layer = (uint8_t)atoi(a);
+    Serial.println(faderBuddy.writeRegister(REG_ACTIVE_LAYER, &layer, 1) ? "OK" : "ERR write");
 
   } else if (strcmp(cmd, "haptic") == 0) {
     // haptic <layer> <config16>
@@ -429,12 +416,8 @@ void handleCommand(char* line) {
     char* b = strtok(nullptr, " ");
     if (a == nullptr || b == nullptr) { Serial.println("ERR usage: haptic <layer> <cfg>"); return; }
     uint16_t cfg = (uint16_t)strtoul(b, nullptr, 0);
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_LAYER_HAPTIC_CONFIG);
-    WireFaderBuddy.write((uint8_t)atoi(a));
-    WireFaderBuddy.write((uint8_t)(cfg >> 8));
-    WireFaderBuddy.write((uint8_t)(cfg & 0xFF));
-    Serial.println(WireFaderBuddy.endTransmission() == 0 ? "OK" : "ERR write");
+    const uint8_t data[] = {(uint8_t)atoi(a), (uint8_t)(cfg >> 8), (uint8_t)(cfg & 0xFF)};
+    Serial.println(faderBuddy.writeRegister(REG_LAYER_HAPTIC_CONFIG, data, sizeof(data)) ? "OK" : "ERR write");
 
   } else if (strcmp(cmd, "servo") == 0) {
     char* a = strtok(nullptr, " ");
@@ -476,22 +459,12 @@ void handleCommand(char* line) {
     char* b = strtok(nullptr, " ");
     if (a == nullptr || b == nullptr) { Serial.println("ERR usage: gain <index> <value>"); return; }
     int16_t v = (int16_t)atoi(b);
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_DEBUG_GAINS);
-    WireFaderBuddy.write((uint8_t)atoi(a));
-    WireFaderBuddy.write((uint8_t)((uint16_t)v >> 8));
-    WireFaderBuddy.write((uint8_t)((uint16_t)v & 0xFF));
-    Serial.println(WireFaderBuddy.endTransmission() == 0 ? "OK" : "ERR write");
+    const uint8_t data[] = {(uint8_t)atoi(a), (uint8_t)((uint16_t)v >> 8), (uint8_t)((uint16_t)v & 0xFF)};
+    Serial.println(faderBuddy.writeRegister(REG_DEBUG_GAINS, data, sizeof(data)) ? "OK" : "ERR write");
 
   } else if (strcmp(cmd, "dbg") == 0) {
     uint8_t d[18];
-    WireFaderBuddy.beginTransmission(FADER_BUDDY_I2C_ADDR);
-    WireFaderBuddy.write(REG_DEBUG_STATUS);
-    if (WireFaderBuddy.endTransmission(false) != 0) { Serial.println("ERR write"); return; }
-    if (WireFaderBuddy.requestFrom((uint8_t)FADER_BUDDY_I2C_ADDR, (size_t)18) != 18) {
-      Serial.println("ERR read"); return;
-    }
-    for (uint8_t i = 0; i < 18; i++) d[i] = WireFaderBuddy.read();
+    if (!faderBuddy.readRegister(REG_DEBUG_STATUS, d, sizeof(d))) { Serial.println("ERR read"); return; }
     int16_t v[9];
     for (uint8_t i = 0; i < 9; i++) v[i] = (int16_t)(((uint16_t)d[i*2] << 8) | d[i*2+1]);
     Serial.print("OK calib_min="); Serial.print((uint16_t)v[0]);

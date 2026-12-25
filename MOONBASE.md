@@ -27,6 +27,14 @@ so the Commander strip carrier has its MX1.25 connector in the reverse order (ca
 Do not connect a rev1 board (pin 1 = V_MOT) to the Commander carrier: with the reversed cable
 V_MOT lands on the carrier's SCL pin. J1, J4 and J5 stay unpopulated in the Commander.
 
+## I2C
+
+Firmware 2.0 puts every register access in the frame of the Commander buses (CRC-16, sequence
+number, safe repeats): `firmware/src/shared/i2c_frame.h`. The format is described in
+[moonbase-commander-protocol](https://github.com/Moonbase-Systems/moonbase-commander-protocol/blob/main/docs/fader-buddy.md).
+`firmware/test/i2c_frame/vectors.txt` holds frames made by the bus library of the Commander; the
+tests here answer them with the real firmware.
+
 ## Board
 
 1.6 mm FR-4, HASL lead-free, JLCPCB assembly (J3 is hand-soldered THT).
