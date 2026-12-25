@@ -35,6 +35,11 @@ number, safe repeats): `firmware/src/shared/i2c_frame.h`. The format is describe
 `firmware/test/i2c_frame/vectors.txt` holds frames made by the bus library of the Commander; the
 tests here answer them with the real firmware.
 
+Three accesses stay without a frame and without a CRC on purpose: reading `REG_VERSION`, reading
+`REG_FW_VERSION` and entering the bootloader. The original FaderBuddy firmware (scottbez1/FaderBuddy)
+is not ours and has no CRC there. A host has to recognise a fader that runs it and put our firmware
+on it over I2C. Do not move these accesses into the frame.
+
 ## Board
 
 1.6 mm FR-4, HASL lead-free, JLCPCB assembly (J3 is hand-soldered THT).
