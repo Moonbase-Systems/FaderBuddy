@@ -45,9 +45,10 @@ void setup();
 void loop();
 extern int16_t motor_drive_value;
 extern uint16_t touch_recal_count;
-extern uint8_t layer_restore_positions[8];
-extern uint8_t layer_speeds[8];
-extern uint16_t layer_haptic_configs[8];
+extern uint16_t input_calib_min, input_calib_max;
+extern volatile uint8_t layer_restore_positions[8];
+extern volatile uint8_t layer_speeds[8];
+extern volatile uint16_t layer_haptic_configs[8];
 extern volatile bool i2c_enter_bootloader_request;
 extern volatile bool i2c_clear_error_request;
 extern volatile bool i2c_self_cal_request;
@@ -250,12 +251,13 @@ static void test_plain() {
   // Protocol 5 writes do nothing
   const uint8_t self_cal[] = {REG_SELF_CAL}, clear[] = {REG_CLEAR_ERROR};
   const uint8_t target[] = {REG_LAYER_TARGET, 1, 99, 255};
+  const uint8_t before = layer_restore_positions[1];
   Wire.bus_write(ADDRESS, self_cal, 1);
   Wire.bus_write(ADDRESS, clear, 1);
   Wire.bus_write(ADDRESS, target, 4);
   CHECK(!i2c_self_cal_request && !i2c_clear_error_request);
   run_ms(1);
-  CHECK(layer_restore_positions[1] == 10);
+  CHECK(before != 99 && layer_restore_positions[1] == before);
 
   // The bootloader needs every bit of its magic, and its own address
   uint8_t enter[] = {REG_ENTER_BOOTLOADER, 0xB0, 0x07, 0x10, 0x53, 0x00};
@@ -431,6 +433,211 @@ static void test_stop() {
   CHECK(mode() == MODE_INPUT_IDLE);
 }
 
+static const uint8_t TARGET = I2C_FRAME_REGISTER(REG_LAYER_TARGET);
+static const uint8_t HAPTIC = I2C_FRAME_REGISTER(REG_LAYER_HAPTIC_CONFIG);
+
+// Sends once what a host sends while loop() is at work.
+static std::vector<std::vector<uint8_t>> interrupt_requests;
+static void on_interrupt() {
+  const auto requests = interrupt_requests;
+  interrupt_requests.clear();
+  for (const auto &r : requests) {
+    CHECK(request(r[0], {r.begin() + 1, r.end()}, nullptr, 0) == I2C_FRAME_OK);
+  }
+}
+
+// More than one write before loop() comes around: none that got a good reply may
+// be lost, whatever comes after it.
+static void test_burst_layers() {
+  for (uint8_t layer = 1; layer < 8; layer++) write_register(REG_LAYER_TARGET, {layer, (uint8_t)(layer * 30), layer});
+  run_ms(1);
+  for (uint8_t layer = 1; layer < 8; layer++) {
+    CHECK(read_register(REG_LAYER_TARGET, 1, {layer}) == layer * 30u);
+    CHECK(layer_speeds[layer] == layer);
+  }
+}
+
+static void test_burst_haptics() {
+  for (uint8_t layer = 1; layer < 8; layer++) write_register(REG_LAYER_HAPTIC_CONFIG, {layer, 0x02, (uint8_t)(layer << 3 | HAPTIC_DETENTS)});
+  run_ms(1);
+  for (uint8_t layer = 1; layer < 8; layer++) {
+    CHECK(read_register(REG_LAYER_HAPTIC_CONFIG, 2, {layer}) == 0x0200u + (layer << 3 | HAPTIC_DETENTS));
+  }
+}
+
+// The same while loop() waits after CAL_TOUCH, or is in the middle of the queue.
+static void test_burst_during_loop() {
+  for (bool touch : {false, true}) {
+    if (touch) write_register(REG_CAL_TOUCH);
+    for (uint8_t layer = 1; layer < 8; layer++) {
+      interrupt_requests.push_back({TARGET, layer, (uint8_t)(layer + 100 + touch), 255});
+    }
+    mock_interrupt = on_interrupt;
+    run_ms(12);
+    mock_interrupt = nullptr;
+    CHECK(interrupt_requests.empty());
+    for (uint8_t layer = 1; layer < 8; layer++) CHECK(layer_restore_positions[layer] == layer + 100 + touch);
+  }
+}
+
+static void settle(uint8_t layer, uint8_t target) {
+  run_ms(2500);
+  CHECK(mode() == MODE_INPUT_IDLE && read_register(REG_ACTIVE_LAYER, 1) == layer);
+  CHECK(layer_restore_positions[layer] == target);
+  // The ends are the ones of the last self-calibration
+  CHECK(fabsf(carriage - (input_calib_min + target * (input_calib_max - input_calib_min) / 255.0f)) < 15);
+}
+
+static void test_burst_order() {
+  // The last one wins, and without a speed the one before keeps its speed
+  write_register(REG_LAYER_TARGET, {0, 50, 200});
+  write_register(REG_LAYER_TARGET, {0, 60});
+  settle(0, 60);
+  CHECK(layer_speeds[0] == 200);
+
+  // A target and a layer change in one pass, in both orders
+  write_register(REG_LAYER_TARGET, {4, 200, 255});
+  write_register(REG_ACTIVE_LAYER, {4});
+  settle(4, 200);
+  write_register(REG_ACTIVE_LAYER, {5});
+  write_register(REG_LAYER_TARGET, {5, 90, 255});
+  settle(5, 90);
+  // To the layer that is left
+  write_register(REG_LAYER_TARGET, {5, 70, 255});
+  write_register(REG_ACTIVE_LAYER, {4});
+  settle(4, 200);
+  CHECK(layer_restore_positions[5] == 70);
+  // Right when loop() has just taken the layer change
+  write_register(REG_ACTIVE_LAYER, {5});
+  interrupt_requests = {{TARGET, 5, 160, 255}};
+  mock_interrupt = on_interrupt;
+  run_us(100);
+  mock_interrupt = nullptr;
+  settle(5, 160);
+
+  // STOP takes back what came before it, not what comes after it
+  write_register(REG_LAYER_TARGET, {5, 20, 255});
+  write_register(REG_ACTIVE_LAYER, {0});
+  CHECK(request(I2C_FRAME_STOP, {}, nullptr, 0) == I2C_FRAME_OK);
+  run_ms(1000);
+  CHECK(motor_drive_value == 0 && read_register(REG_ACTIVE_LAYER, 1) == 5);
+  CHECK(request(I2C_FRAME_STOP, {}, nullptr, 0) == I2C_FRAME_OK);
+  write_register(REG_LAYER_TARGET, {0, 128, 255});
+  write_register(REG_ACTIVE_LAYER, {0});
+  settle(0, 128);
+
+  // A self-calibration goes on, and the fader ends where the write wanted it
+  write_register(REG_SELF_CAL);
+  write_register(REG_LAYER_TARGET, {0, 100, 255});
+  run_ms(50);
+  CHECK(mode() == MODE_SELF_CALIBRATION);
+  write_register(REG_LAYER_TARGET, {0, 220, 255});
+  for (int i = 0; i < 120 && mode() == MODE_SELF_CALIBRATION; i++) run_ms(500);
+  run_ms(2500);
+  CHECK(mode() == MODE_INPUT_IDLE && layer_restore_positions[0] == 220 && carriage > 780);
+}
+
+// What the fader cannot do now is refused, not acknowledged and forgotten.
+static void test_refused_state() {
+  // In the hand of the user
+  write_register(REG_LAYER_TARGET, {0, 128, 255});
+  run_ms(2500);
+  jammed = true;
+  carriage = 300;
+  run_ms(50);
+  CHECK(mode() == MODE_INPUT_ACTIVE);
+  CHECK(refusal(TARGET, {0, 200, 7}) == I2C_FRAME_ERR_STATE);
+  CHECK(layer_speeds[0] == 255);
+  write_register(REG_LAYER_TARGET, {6, 201});  // another layer is fine
+  // A layer change waits for the user, and going back takes it back.
+  write_register(REG_ACTIVE_LAYER, {3});
+  run_ms(1);
+  write_register(REG_ACTIVE_LAYER, {0});
+  jammed = false;
+  run_ms(2500);
+  CHECK(mode() == MODE_INPUT_IDLE && read_register(REG_ACTIVE_LAYER, 1) == 0);
+  CHECK(layer_restore_positions[6] == 201);
+
+  // In the error state
+  jammed = true;
+  write_register(REG_LAYER_TARGET, {0, 250, 255});
+  run_ms(8200);
+  CHECK(mode() == MODE_ERROR);
+  CHECK(refusal(TARGET, {0, 100}) == I2C_FRAME_ERR_STATE);
+  CHECK(refusal(I2C_FRAME_REGISTER(REG_ACTIVE_LAYER), {2}) == I2C_FRAME_ERR_STATE);
+  CHECK(refusal(I2C_FRAME_REGISTER(REG_SELF_CAL), {}) == I2C_FRAME_ERR_STATE);
+  write_register(REG_LAYER_TARGET, {6, 202});
+  jammed = false;
+  // Cleared and moved in one pass
+  write_register(REG_CLEAR_ERROR);
+  write_register(REG_LAYER_TARGET, {0, 128, 255});
+  settle(0, 128);
+  CHECK(layer_restore_positions[6] == 202);
+
+  // Detents that the fader cannot make
+  CHECK(refusal(HAPTIC, {1, 0, HAPTIC_DETENTS}) == I2C_FRAME_ERR_VALUE);
+  CHECK(refusal(HAPTIC, {1, 0, 11 << 3 | HAPTIC_DETENTS}) == I2C_FRAME_ERR_VALUE);
+}
+
+// Bursts of up to 12 requests with 10% damaged and 2% lost transfers, half of
+// them from an interrupt inside loop(). For every layer the test knows what the
+// fader may hold: the last write with a good reply, or one after it that the host
+// gave up, because that one may have been done or not.
+static std::vector<uint8_t> may_hold[8];
+static struct { uint32_t requests, good, unsure, wrong; } burst;
+
+static void send_burst() {
+  mock_interrupt = nullptr;
+  for (uint32_t n = 1 + next_random() % 12; n != 0; n--) {
+    const uint8_t layer = 1 + next_random() % 7;
+    const uint8_t target = next_random();
+    uint8_t out[1];
+    burst.requests++;
+    if (next_random() % 4 == 0) {
+      if (request(TARGET, {layer}, out, 1) != I2C_FRAME_OK) {
+        burst.unsure++;
+        continue;
+      }
+      bool known = false;
+      for (uint8_t value : may_hold[layer]) known |= value == out[0];
+      burst.wrong += !known;
+    } else if (request(TARGET, {layer, target}, out, 0) == I2C_FRAME_OK) {
+      may_hold[layer] = {target};
+    } else {
+      may_hold[layer].push_back(target);
+      burst.unsure++;
+      continue;
+    }
+    burst.good++;
+  }
+}
+
+static void test_noise_bursts() {
+  for (uint8_t layer = 1; layer < 8; layer++) may_hold[layer] = {layer_restore_positions[layer]};
+  wire.flip_per_mille = 100;
+  wire.lose_per_mille = 20;
+  while (burst.requests < 200000) {
+    if (next_random() % 2) {
+      send_burst();
+    } else {
+      mock_interrupt = send_burst;
+    }
+    run_us(200);
+    CHECK(mock_interrupt == nullptr);
+    for (uint8_t layer = 1; layer < 8; layer++) {
+      bool known = false;
+      for (uint8_t value : may_hold[layer]) known |= value == layer_restore_positions[layer];
+      burst.wrong += !known;
+      may_hold[layer] = {layer_restore_positions[layer]};
+    }
+  }
+  wire.flip_per_mille = wire.lose_per_mille = 0;
+  printf("bursts: %u requests, %u good, %u given up, %u wrong or lost\n", burst.requests, burst.good, burst.unsure, burst.wrong);
+  CHECK(burst.good > 190000 && burst.unsure > 0);
+  CHECK(burst.wrong <= 5);  // as in test_noise()
+  CHECK(motor_drive_value == 0);
+}
+
 // 200000 requests with 10% damaged and 2% lost transfers. Every write has other
 // data, so what the fader holds shows whether a request was done, and which.
 static void test_noise() {
@@ -523,19 +730,33 @@ static void test_vectors(const char *path) {
 }
 
 int main(int argc, char **argv) {
-  CHECK(argc == 2);
+  CHECK(argc >= 2);
   ADC1.RES.value = 1024;
   ADC1.INTFLAGS = ADC_RESRDY_bm;
   setup();
   run_ms(20);
 
-  test_frame();
-  test_vectors(argv[1]);
-  test_registers();
-  test_plain();
-  test_done_once();
-  test_stop();
-  test_noise();
+  const struct { const char *name; void (*run)(); } tests[] = {
+    {"frame", test_frame},
+    {"registers", test_registers},
+    {"plain", test_plain},
+    {"done_once", test_done_once},
+    {"stop", test_stop},
+    {"burst_layers", test_burst_layers},
+    {"burst_haptics", test_burst_haptics},
+    {"burst_during_loop", test_burst_during_loop},
+    {"burst_order", test_burst_order},
+    {"refused_state", test_refused_state},
+    {"noise", test_noise},
+    {"noise_bursts", test_noise_bursts},
+  };
+  // The vectors need the fader as it is after a start. With a second argument
+  // only that test runs.
+  if (argc == 2) test_vectors(argv[1]);
+  run_ms(1500);
+  for (const auto &test : tests) {
+    if (argc == 2 || strcmp(argv[2], test.name) == 0) test.run();
+  }
   puts("OK");
   return 0;
 }

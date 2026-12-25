@@ -594,7 +594,7 @@ void FaderBuddy::remote_move_to(uint8_t position, uint8_t layer, uint8_t speed) 
   if (access_register_(REG_LAYER_TARGET, data, speed_supported_ ? 3 : 2)) {
     ESP_LOGD(TAG, "Set layer %d target to %d (user position) at speed %d", layer, position, speed);
   } else {
-    ESP_LOGE(TAG, "Failed to write layer %d target", layer);
+    ESP_LOGW(TAG, "Layer %d target not set", layer);
   }
 }
 
@@ -623,8 +623,13 @@ bool FaderBuddy::access_register_(uint8_t reg, const uint8_t *data, uint8_t len,
     uint8_t reason = 0;
     auto result = i2c_frame_request(&frame_host_, this->get_i2c_address(), I2C_FRAME_REGISTER(reg), data, len,
                                     out_len != 0 ? out : &reason, out_len);
-    if (result == I2C_FRAME_REFUSED) {
-      ESP_LOGE(TAG, "Fader refused register 0x%02X, reason %d", reg, out_len != 0 ? out[0] : reason);
+    if (out_len != 0) {
+      reason = out[0];
+    }
+    if (result == I2C_FRAME_REFUSED && reason == I2C_FRAME_ERR_STATE) {
+      ESP_LOGW(TAG, "Fader cannot do register 0x%02X now: it is in the user's hand or has an error", reg);
+    } else if (result == I2C_FRAME_REFUSED) {
+      ESP_LOGE(TAG, "Fader refused register 0x%02X, reason %d", reg, reason);
     } else if (result != I2C_FRAME_OK) {
       ESP_LOGE(TAG, "No good answer for register 0x%02X in %d attempts", reg, I2C_FRAME_TRIES);
     }

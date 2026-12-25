@@ -320,7 +320,10 @@ The FaderBuddy acts as an I2C peripheral with a configurable address (base 0x20 
   work without one, the same on every firmware and next to the bootloader, so a host can
   always find and update a fader. Never add another plain access: one damaged bit could
   turn a frame into it
-- **Flash is nearly full**: `fb_app_only` has 14848 bytes and leaves under 50 free.
+- **An empty reply is a promise**: a write that was acknowledged takes effect. The ISR
+  stores it per layer or refuses it (`I2C_FRAME_ERR_STATE`); never add a single waiting
+  slot that a second write can overwrite
+- **Flash is nearly full**: `fb_app_only` has 14848 bytes and leaves about 400 free.
   Check the size after every change
 - **Layer-addressed registers** (0x0E, 0x0F): Require layer index (0-7) in the access sequence
 - **8 layers per fader**: Each with independent target position and haptic configuration

@@ -94,6 +94,7 @@ Layer changes are **deferred** during user input to prevent interrupting the use
 - Layer change request is stored as pending
 - Firmware continues operating on current layer
 - When user releases fader and it transitions to INPUT_IDLE, the pending layer change applies
+- A request for the layer that is still active takes the pending change back
 
 **MODE_INPUT_IDLE or MODE_REMOTE_MOVEMENT_IN_PROGRESS**:
 - Layer change applies immediately
@@ -105,8 +106,17 @@ Layer changes are **deferred** during user input to prevent interrupting the use
 - Applies when calibration finishes
 
 **MODE_ERROR**:
-- Layer change requests are ignored (not deferred)
+- Layer change requests are refused (not deferred)
 - Error must be cleared before layer switching is allowed
+
+### Writes the Fader Cannot Take
+
+Every write with a good reply takes effect, also when several arrive before the main loop comes around: each layer has its own place for them, and the last one for a layer wins. What the fader cannot do at the moment is refused with `I2C_FRAME_ERR_STATE`:
+
+- A target for the active layer in MODE_INPUT_ACTIVE: the user has the last word
+- A target for the active layer, a layer change or a self-calibration in MODE_ERROR, until a CLEAR_ERROR is written
+
+Targets for other layers are always taken. A target for the active layer during self-calibration is where the fader goes at the end of it.
 
 ### Restore Position Updates
 
@@ -272,12 +282,10 @@ Haptic configs can be set statically in YAML or changed dynamically via actions.
 ### Firmware
 
 **Layer management functions** (`firmware/src/main.cpp`):
-- `request_layer_change()`: Handles layer change requests with deferral logic
 - `apply_layer_change()`: Executes layer switch and initiates movement
-- `write_layer_target()`: Handles target position writes for any layer
-- `write_layer_haptic_config()`: Handles haptic config writes for any layer
+- `move_to_layer_position()`: Moves to the restore position of the active layer, at its speed
 
-**I2C handlers**: `i2c_handle_request()` gets one checked request at a time, with the layer in its data, and fills in the reply.
+**I2C handlers**: `i2c_handle_request()` gets one checked request at a time, with the layer in its data, and fills in the reply. It writes targets, speeds and haptic configs straight into the per-layer arrays. `process_i2c_requests()` in the main loop then starts what has to move, and defers layer changes.
 
 **Mode transitions**: Check for `pending_layer_change` when entering MODE_INPUT_IDLE and apply if present.
 

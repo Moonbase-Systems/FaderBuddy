@@ -34,12 +34,21 @@
 #define PIN_PC3 23
 
 extern uint32_t mock_us;  // time only passes when the test says so
+// An I2C interrupt in the middle of loop(): runs where interrupts come back on
+// after a critical section, and during a delay().
+extern void (*mock_interrupt)();
+inline void mock_run_interrupt() {
+  if (mock_interrupt) mock_interrupt();
+}
 inline uint32_t millis() { return mock_us / 1000; }
 inline uint32_t micros() { return mock_us; }
-inline void delay(uint32_t ms) { mock_us += ms * 1000; }
+inline void delay(uint32_t ms) {
+  mock_us += ms * 1000;
+  mock_run_interrupt();
+}
 inline void cli() {}
 inline void noInterrupts() {}
-inline void interrupts() {}
+inline void interrupts() { mock_run_interrupt(); }
 inline void takeOverTCA0() {}
 
 struct MockVport { uint8_t DIR, OUT, IN; };
