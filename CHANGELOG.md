@@ -71,8 +71,18 @@ for production purposes.
   fader does a repeated request only once and answers with the same reply. The
   registers and their values are the same as in v5. The layout is the one of the
   Moonbase Commander buses, see `firmware/src/shared/i2c_frame.h`.
-- Requests that the fader does not know, or with a wrong length or a layer above
-  7, are refused with a reason. They were ignored before.
+- Requests that the fader does not know, or with a wrong length, a layer above 7
+  or a detent count it cannot make, are refused with a reason. So is what it
+  cannot do at the moment: a target for the layer in the user's hand, and a move,
+  layer change or self-calibration while an error is latched. All of these were
+  ignored before.
+- Fixed writes that overwrote each other. The fader kept one waiting target and
+  one waiting haptic config, so a second write before the main loop came around
+  replaced the first one, even for another layer. Now every layer has its own
+  place.
+- A target written during self-calibration is where the fader goes at the end of
+  it, and writing the active layer takes back a layer change that still waits for
+  the user. Both were ignored before.
 - Two new requests: `STOP` takes the drive off until the next move or
   self-calibration, haptics included, and works as a general call to all faders
   on the bus. `ECHO` returns its data, for measuring the bus.

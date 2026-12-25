@@ -63,6 +63,7 @@
 // Reasons in an I2C_FRAME_ERROR reply
 #define I2C_FRAME_ERR_UNKNOWN (1)  // no such request
 #define I2C_FRAME_ERR_LENGTH (2)   // the request does not take this many bytes
+#define I2C_FRAME_ERR_STATE (4)    // not now: the user holds the fader, or it has an error
 #define I2C_FRAME_ERR_VALUE (5)    // a value is out of range
 
 // The requests of the fader itself are the registers of i2c_data.h. Types below

@@ -145,6 +145,10 @@
  * - All multi-byte values are big-endian (MSB first)
  * - A request that the fader does not know, or with a wrong length or value, is
  *   refused: the reply has the type I2C_FRAME_ERROR and one byte with the reason.
+ *   So is one that it cannot do now (I2C_FRAME_ERR_STATE): a target for the layer
+ *   in the user's hand, or a move, layer change or SELF_CAL in MODE_ERROR.
+ * - An empty reply means that the write is taken. Writes may follow each other at
+ *   once; the last one for a register and layer wins.
  * - Two more requests are not registers: I2C_FRAME_STOP takes the drive off until
  *   the next move or self-calibration, haptics included, and may be written as a
  *   general call to all faders at once. I2C_FRAME_ECHO returns its data.

@@ -17,6 +17,7 @@
 #include "Wire.h"
 
 uint32_t mock_us = 0;
+void (*mock_interrupt)() = nullptr;
 MockVport VPORTA, VPORTB, VPORTC = {0, 0, 0x07};  // no address jumper: 0x20
 MockPort PORTC;
 MockTca TCA0;

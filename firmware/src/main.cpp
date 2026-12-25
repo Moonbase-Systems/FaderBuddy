@@ -166,13 +166,15 @@ uint16_t input_calib_max = 1010;
 int16_t target_adc = 512;
 
 // Haptic configuration storage
-uint32_t haptic_config = 0;  // Bit-packed haptic configuration register (currently active layer's config)
+uint16_t haptic_config = 0;  // Bit-packed haptic configuration register (currently active layer's config)
 
 // Layer state storage (34 bytes total) - Protocol v5+
-uint16_t layer_haptic_configs[8];      // 16 bytes - 16-bit haptic config per layer
-uint8_t layer_restore_positions[8];    // 8 bytes - restore position per layer (0-255)
-uint8_t layer_speeds[8];               // 8 bytes - per-layer move speed (see LAYER_SPEED_*)
-uint8_t active_layer = 0;              // 1 byte - currently active layer (0-7)
+// The I2C ISR writes the three arrays directly. With a place for every layer, no
+// write can push out another one that the main loop has not seen yet.
+volatile uint16_t layer_haptic_configs[8];   // 16 bytes - 16-bit haptic config per layer
+volatile uint8_t layer_restore_positions[8]; // 8 bytes - restore position per layer (0-255)
+volatile uint8_t layer_speeds[8];            // 8 bytes - per-layer move speed (see LAYER_SPEED_*)
+volatile uint8_t active_layer = 0;           // 1 byte - currently active layer (0-7)
 uint8_t pending_layer_change = 0xFF;   // 1 byte - deferred layer change (0xFF = none, 0-7 = layer)
 
 const int16_t WINDOW_SIZE = 8;
@@ -197,21 +199,7 @@ volatile bool i2c_stop_request = false;
 volatile bool i2c_enter_bootloader_request = false;  // set when a valid REG_ENTER_BOOTLOADER arrives
 volatile uint8_t i2c_layer_change_request = 0xFF;  // 0xFF = none, 0-7 = layer
 
-struct LayerTargetWrite {
-  uint8_t layer;
-  uint8_t target;
-  uint8_t speed;     // optional move speed (see LAYER_SPEED_*)
-  bool has_speed;    // false = write without the byte, leave the layer's speed as-is
-  bool valid;
-};
-volatile LayerTargetWrite i2c_layer_target_write = {0, 0, LAYER_SPEED_FULL, false, false};
-
-struct LayerHapticWrite {
-  uint8_t layer;
-  uint16_t config;
-  bool valid;
-};
-volatile LayerHapticWrite i2c_layer_haptic_write = {0, 0, false};
+volatile uint8_t i2c_targets_written = 0;  // bit per layer: its restore position is new
 
 #if DEBUG_DRIVE
 // ---------------------------------------------------------------------------
@@ -266,11 +254,9 @@ void calibrate_touch();
 void reset_tap_detection();
 
 // Forward declarations for layer management functions (Protocol v5+)
-void request_layer_change(uint8_t new_layer);
 void apply_layer_change(uint8_t new_layer);
-void write_layer_target(uint8_t layer, uint8_t target);
+void move_to_layer_position();
 void apply_move_speed(uint8_t speed);
-void write_layer_haptic_config(uint8_t layer, uint16_t config);
 
 Mode get_mode() {
   return static_cast<Mode>((state & STATE_MODE_bm) >> STATE_MODE_bp);
@@ -398,6 +384,11 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
     return -I2C_FRAME_ERR_VALUE;
   }
 
+  // An error blocks everything that moves the fader, unless CLEAR_ERROR is
+  // already waiting for the main loop.
+  const Mode mode = get_mode();
+  const bool error = mode == MODE_ERROR && !i2c_clear_error_request;
+
   // How many bytes of data the request takes. Compared behind the switch, so that
   // an unknown request is never reported as a wrong length. That is soon enough
   // for a read; a request that does something looks at len itself.
@@ -414,7 +405,7 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
       // Whatever was asked for before the stop and not started yet is off, too.
       i2c_self_cal_request = false;
       i2c_layer_change_request = 0xFF;
-      i2c_layer_target_write.valid = false;
+      i2c_targets_written = 0;
 #if DEBUG_DRIVE
       i2c_debug_drive_valid = false;
 #endif
@@ -480,7 +471,9 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
       if (len == 0) i2c_clear_error_request = true;
       break;
     case I2C_FRAME_REGISTER(REG_SELF_CAL):
-      if (len == 0) i2c_self_cal_request = true;
+      if (len != 0) break;
+      if (error) return -I2C_FRAME_ERR_STATE;
+      i2c_self_cal_request = true;
       break;
 
     case I2C_FRAME_REGISTER(REG_ACTIVE_LAYER):
@@ -489,6 +482,7 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
         value_len = 1;
       } else {
         takes = 1;
+        if (error) return -I2C_FRAME_ERR_STATE;
         if (len == 1) i2c_layer_change_request = layer;
       }
       break;
@@ -499,12 +493,14 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
         value_len = 1;
       } else if (len == 2 || len == 3) {
         takes = len;
+        // The user has the last word on the layer in his hand.
+        if (layer == active_layer && (error || mode == MODE_INPUT_ACTIVE)) {
+          return -I2C_FRAME_ERR_STATE;
+        }
+        layer_restore_positions[layer] = data[1];
         // Without the speed byte the layer's existing speed is left alone.
-        i2c_layer_target_write.layer = layer;
-        i2c_layer_target_write.target = data[1];
-        i2c_layer_target_write.has_speed = (len == 3);
-        i2c_layer_target_write.speed = data[2];
-        i2c_layer_target_write.valid = true;
+        if (len == 3) layer_speeds[layer] = data[2];
+        i2c_targets_written |= 1 << layer;
       }
       break;
     case I2C_FRAME_REGISTER(REG_LAYER_HAPTIC_CONFIG):
@@ -514,9 +510,13 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
         value_len = 2;
       } else if (len == 3) {
         takes = 3;
-        i2c_layer_haptic_write.layer = layer;
-        i2c_layer_haptic_write.config = (uint16_t)(data[1] << 8 | data[2]);
-        i2c_layer_haptic_write.valid = true;
+        const uint16_t config = data[1] << 8 | data[2];
+        const uint8_t detents = (config & HAPTIC_DETENT_COUNT_bm) >> HAPTIC_DETENT_COUNT_bp;
+        if ((config & HAPTIC_MODE_bm) >> HAPTIC_MODE_bp == HAPTIC_DETENTS &&
+            (detents < 1 || detents > 10)) {
+          return -I2C_FRAME_ERR_VALUE;
+        }
+        layer_haptic_configs[layer] = config;
       }
       break;
 
@@ -537,6 +537,7 @@ int8_t i2c_handle_request(uint8_t type, const uint8_t *data, uint8_t len, uint8_
     case I2C_FRAME_REGISTER(REG_DEBUG_GAINS):
       takes = 3;
       if (len != 3) break;
+      if (i2c_debug_gain_valid) return -I2C_FRAME_ERR_STATE;  // the last one still waits
       i2c_debug_gain_index = data[0];
       i2c_debug_gain_value = (int16_t)(data[1] << 8 | data[2]);
       i2c_debug_gain_valid = true;
@@ -737,19 +738,6 @@ uint16_t get_nearest_detent_position(uint8_t detent_count, uint16_t current_posi
 // Layer Management Functions (Protocol v5+)
 // ============================================================================
 
-// Request layer change - may be deferred based on current mode
-void request_layer_change(uint8_t new_layer) {
-  if (new_layer > 7) return;  // Invalid layer
-  if (new_layer == active_layer) return;  // Already on this layer
-
-  Mode mode = get_mode();
-  if (mode == MODE_ERROR) {
-    return;  // Ignore - no deferral
-  }
-
-  pending_layer_change = new_layer;  // Defer until appropriate to apply
-}
-
 // Enter (or restart) a remote move toward the current target_adc. Every caller
 // needs the same three timestamps reset together - a half-reset move either
 // times out early or never does.
@@ -771,64 +759,21 @@ void begin_remote_move() {
   set_mode(MODE_REMOTE_MOVEMENT_IN_PROGRESS);
 }
 
-// Apply layer change and start movement to new layer's restore position
-void apply_layer_change(uint8_t new_layer) {
-  // Start movement to new layer's restore position
+// Move to where the active layer wants to be, at its speed.
+void move_to_layer_position() {
   target_adc = BOUNDED_LERP_UINT16(
-    layer_restore_positions[new_layer], 0, 255,
+    layer_restore_positions[active_layer], 0, 255,
     input_calib_min, input_calib_max
   );
-  apply_move_speed(layer_speeds[new_layer]);
+  apply_move_speed(layer_speeds[active_layer]);
   begin_remote_move();
+}
 
-  // Load new layer's haptic config
-  haptic_config = layer_haptic_configs[new_layer];
-
+// Apply layer change and start movement to new layer's restore position
+void apply_layer_change(uint8_t new_layer) {
   pending_layer_change = 0xFF;
   active_layer = new_layer;
-}
-
-// Write target position to a specific layer
-void write_layer_target(uint8_t layer, uint8_t target) {
-  if (layer > 7) return;
-
-  if (layer == active_layer) {
-    // Starting a move and retargeting one already under way are the same
-    // thing. Anything else - the user has control, an error is latched, a
-    // calibration is running - leaves the fader alone.
-    Mode mode = get_mode();
-    if (mode == MODE_INPUT_IDLE || mode == MODE_REMOTE_MOVEMENT_IN_PROGRESS) {
-      layer_restore_positions[layer] = target;
-      target_adc = BOUNDED_LERP_UINT16(target, 0, 255, input_calib_min, input_calib_max);
-      apply_move_speed(layer_speeds[layer]);
-      begin_remote_move();
-    }
-  } else {
-    // Non-active layer - just update restore position
-    layer_restore_positions[layer] = target;
-  }
-}
-
-// Write haptic configuration to a specific layer (16-bit format)
-void write_layer_haptic_config(uint8_t layer, uint16_t config) {
-  if (layer > 7) return;
-
-  // Validate haptic configuration
-  HapticMode haptic_mode = static_cast<HapticMode>((config & HAPTIC_MODE_bm) >> HAPTIC_MODE_bp);
-  if (haptic_mode == HAPTIC_DETENTS) {
-    uint8_t detent_count = (config & HAPTIC_DETENT_COUNT_bm) >> HAPTIC_DETENT_COUNT_bp;
-    if (detent_count < 1 || detent_count > 10) {
-      return;  // Invalid config - reject
-    }
-  }
-
-  // Store config for layer
-  layer_haptic_configs[layer] = config;
-
-  // If active layer, apply immediately (even during MODE_INPUT_ACTIVE)
-  if (layer == active_layer) {
-    haptic_config = config;
-  }
+  move_to_layer_position();
 }
 
 // Fold every completed free-running ADC1 conversion into the position filter.
@@ -1157,12 +1102,10 @@ void motor_update() {
           break;
         case MOTORCAL_DONE:
           // Endpoints and motor characterisation are persisted together, then
-          // the carriage goes back to where the layer wanted it - re-lerped,
+          // the carriage goes back to where the layer wants it - re-lerped,
           // since target_adc came from the bounds we have just replaced.
           saveCalibration();
-          target_adc = BOUNDED_LERP_UINT16(layer_restore_positions[active_layer],
-                                           0, 255, input_calib_min, input_calib_max);
-          begin_remote_move();
+          move_to_layer_position();
           break;
       }
       break;
@@ -1239,9 +1182,6 @@ void setup() {
   }
   active_layer = 0;
   pending_layer_change = 0xFF;  // No pending change
-
-  // Load active layer's haptic config into global haptic_config
-  haptic_config = layer_haptic_configs[0];
 
   setup_i2c();
 
@@ -1323,14 +1263,7 @@ void process_i2c_requests() {
   bool stop = false;
   bool enter_bootloader = false;
   uint8_t layer_change = 0xFF;
-  bool has_layer_target = false;
-  uint8_t layer_target_layer = 0;
-  uint8_t layer_target_target = 0;
-  uint8_t layer_target_speed = LAYER_SPEED_FULL;
-  bool layer_target_has_speed = false;
-  bool has_layer_haptic = false;
-  uint8_t layer_haptic_layer = 0;
-  uint16_t layer_haptic_config = 0;
+  uint8_t targets_written = 0;
 #if DEBUG_DRIVE
   bool has_debug_gain = false;
   uint8_t debug_gain_index = 0;
@@ -1343,8 +1276,7 @@ void process_i2c_requests() {
   // Atomically copy all i2c requests in a single critical section
   noInterrupts();
 
-  clear_error = i2c_clear_error_request;
-  i2c_clear_error_request = false;
+  clear_error = i2c_clear_error_request;  // reset below, once the error is gone
 
   self_cal = i2c_self_cal_request;
   i2c_self_cal_request = false;
@@ -1358,14 +1290,10 @@ void process_i2c_requests() {
   layer_change = i2c_layer_change_request;
   i2c_layer_change_request = 0xFF;
 
-  if (i2c_layer_target_write.valid) {
-    has_layer_target = true;
-    layer_target_layer = i2c_layer_target_write.layer;
-    layer_target_target = i2c_layer_target_write.target;
-    layer_target_speed = i2c_layer_target_write.speed;
-    layer_target_has_speed = i2c_layer_target_write.has_speed;
-    i2c_layer_target_write.valid = false;
-  }
+  targets_written = i2c_targets_written;
+  i2c_targets_written = 0;
+
+  haptic_config = layer_haptic_configs[active_layer];
 
 #if DEBUG_DRIVE
   if (i2c_debug_gain_valid) {
@@ -1381,13 +1309,6 @@ void process_i2c_requests() {
     i2c_debug_drive_valid = false;
   }
 #endif
-
-  if (i2c_layer_haptic_write.valid) {
-    has_layer_haptic = true;
-    layer_haptic_layer = i2c_layer_haptic_write.layer;
-    layer_haptic_config = i2c_layer_haptic_write.config;
-    i2c_layer_haptic_write.valid = false;
-  }
 
   interrupts();
 
@@ -1407,29 +1328,28 @@ void process_i2c_requests() {
     if (get_mode() == MODE_ERROR) {
       set_mode(MODE_INPUT_IDLE);
     }
+    i2c_clear_error_request = false;
   }
 
   if (self_cal) {
-    if (get_mode() != MODE_ERROR) {
-      motor_stopped = false;
-      motorcal_begin(millis());
-      set_mode(MODE_SELF_CALIBRATION);
+    motor_stopped = false;
+    motorcal_begin(millis());
+    set_mode(MODE_SELF_CALIBRATION);
+  }
+
+  // Another layer than the active one only keeps its new position. A
+  // self-calibration ends with a move to the position of the active layer.
+  if (targets_written & (1 << active_layer)) {
+    Mode mode = get_mode();
+    if (mode == MODE_INPUT_IDLE || mode == MODE_REMOTE_MOVEMENT_IN_PROGRESS) {
+      move_to_layer_position();
     }
   }
 
-  if (has_layer_target) {
-    if (layer_target_has_speed) {
-      layer_speeds[layer_target_layer & 0x07] = layer_target_speed;
-    }
-    write_layer_target(layer_target_layer, layer_target_target);
-  }
-
+  // Applied by motor_update() as soon as the mode allows it. The layer that is
+  // active already takes back a change that still waits.
   if (layer_change != 0xFF) {
-    request_layer_change(layer_change);
-  }
-
-  if (has_layer_haptic) {
-    write_layer_haptic_config(layer_haptic_layer, layer_haptic_config);
+    pending_layer_change = layer_change == active_layer ? 0xFF : layer_change;
   }
 
 #if DEBUG_DRIVE
