@@ -42,9 +42,11 @@ MotorCalData motor_cal = {0, {0, 0}, {0, 0}, {0, 0}};
 // reaction + detection + coast, not coast alone (see ABOUT_MOTOR_CONTROL.md).
 #define MOTORCAL_STOP_TIME_MS (15)       // ms
 #define MOTORCAL_TAKEUP_MARGIN (20)      // take-up ceiling sits this far above FF
-// Bounds on the derived on-target window.
+// Bounds on the derived on-target window. Both are 8: the Commander wants the
+// fader within 2 of 255, and 20 counts are 5 of 255. See "The deadband has a
+// floor" in ABOUT_MOTOR_CONTROL.md for what to look at if a unit dithers.
 #define MOTORCAL_DEADBAND_LO (8)         // ADC counts
-#define MOTORCAL_DEADBAND_HI (20)
+#define MOTORCAL_DEADBAND_HI (8)
 
 // Measurement procedure: park, ramp to breakaway, then dwell at two duties
 // above breakaway for a two-point fit of k. Runs alternate direction, so each

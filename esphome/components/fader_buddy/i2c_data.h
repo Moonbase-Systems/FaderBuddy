@@ -47,7 +47,7 @@
  * different version without touching this default.
  */
 #define FW_VERSION_MAJOR (2)
-#define FW_VERSION_MINOR (0)
+#define FW_VERSION_MINOR (1)
 #ifndef FW_VERSION
 #define FW_VERSION ((FW_VERSION_MAJOR << 8) | FW_VERSION_MINOR)
 #endif

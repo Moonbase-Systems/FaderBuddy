@@ -214,7 +214,7 @@ At 250 us the loop saturates (loop rate == tick rate) with no margin; don't.
 | `MOVE_BD_RISING/FALLING` | 68 / 86 | Assumed per-direction breakaway duty. **Default only** - measured on a characterised unit. |
 | `MOVE_K_DEFAULT` | 29 | Assumed ADC counts/sec per duty. **Default only** - measured. |
 | `MOVE_VEL_MIN` | 560 | Floor on the velocity reference, and so on the feedforward's clearance above breakaway. |
-| `MOVE_DEADBAND` | 8.0 | On-target window - the final error at which a move is declared arrived. Has a hard floor set by the plant - see below. Don't lower it. Derived per unit when characterised. |
+| `MOVE_DEADBAND` | 8.0 | On-target window - the final error at which a move is declared arrived. Has a hard floor set by the plant - see below. Don't lower it. |
 | `MOVE_STALL_VELOCITY` | 60 | "Not moving" threshold, for the stiction ramp. |
 | `MOVE_RAMP_RATE/MAX` | 250 / 70 | Stall escape strength. |
 | `MOVE_RAMP_DECAY_RATE` | 3500 | How fast the stall escape sheds once moving. Finite, not instant - see below. |
@@ -230,6 +230,11 @@ smallest correction the fader can make is that speed times the time it takes to
 actually stop. A deadband below that floor cannot be satisfied: the controller
 steps past the window in both directions forever, which looks like dithering at
 the end of a move and eventually trips the movement timeout.
+
+Since firmware 2.1 the window is 8 counts on every unit, also where the derived
+one is larger (`MOTORCAL_DEADBAND_LO` and `_HI`). The Commander needs the
+position more than the margin. A unit whose floor is really above 8 shows it as
+dithering or as moves that take the whole timeout; then raise `_HI`.
 
 **That stopping time is not the coast time.** Coast-down is first order with
 tau ~5 ms, so the carriage travels ~`v * 6 ms` after drive is cut - but the

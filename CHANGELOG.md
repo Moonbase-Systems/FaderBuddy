@@ -17,7 +17,7 @@ the protocol version; see `firmware/src/shared/i2c_data.h`.
 | Firmware | Protocol | Component |
 |---|---|---|
 | 1.0 - 1.4 | v5 | any |
-| 2.0 | v6 | 0.4.0 or later |
+| 2.0 - 2.1 | v6 | 0.4.0 or later |
 
 A component newer than the firmware just logs a warning and skips what the
 firmware can't do (e.g. frames with a CRC, move speed, motor characterisation).
@@ -62,6 +62,14 @@ for production purposes.
 ---
 
 ## Firmware (ATtiny1616)
+
+### 2.1 - unreleased
+
+- The on-target window is 8 ADC counts (2 of 255) on every unit. The one that
+  self-calibration derived could be up to 20 counts, and a fader with such a
+  calibration stopped up to 4 of 255 beside the target. On the same unit 60
+  random moves now end within 2, small steps within 3. No new calibration is
+  needed.
 
 ### 2.0 - unreleased
 
