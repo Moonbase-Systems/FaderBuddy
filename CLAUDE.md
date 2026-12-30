@@ -74,7 +74,7 @@ Then you can use PlatformIO commands - make sure to cd to the repo root before r
 # Build firmware
 pio run
 
-# Upload firmware via UPDI (default port: /dev/ttyUSB0)
+# Upload firmware via UPDI (port: upload_port in platformio.ini)
 pio run --target upload
 
 # Monitor serial output (default port: /dev/ttyUSB1)
